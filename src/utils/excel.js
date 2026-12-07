@@ -472,3 +472,153 @@ export async function exportTopProductsExcel(report, fileName, meta = {}) {
 
   XLSX.writeFile(wb, fileName)
 }
+
+/**
+ * Excel export: New Customers report (v230), from the Admin Dashboard.
+ * report: output of buildNewCustomersReport (utils/newCustomersReport.js)
+ * Two sheets — "Summary" and "New Shops List" — matching the November 2026
+ * report layout. Summary cells carry a formula over the list AND its value,
+ * so they show correctly in any viewer and update if a row is corrected.
+ * (SheetJS community edition writes no colours/bold — content only.)
+ */
+export async function exportNewCustomersExcel(report, fileName) {
+  const XLSX = await getXLSX()
+  const { excelSerial, dmy } = await import('./newCustomersReport.js')
+  const wb = XLSX.utils.book_new()
+  const enc = (r, c) => XLSX.utils.encode_cell({ r, c })
+  const sheet = () => ({ _maxR: 0, _maxC: 0 })
+  const put = (ws, r, c, cell) => {
+    ws[enc(r, c)] = cell
+    ws._maxR = Math.max(ws._maxR, r); ws._maxC = Math.max(ws._maxC, c)
+  }
+  const str = (v) => ({ t: 's', v: String(v ?? '') })
+  const num = (v, z, f) => ({ t: 'n', v: Number(v) || 0, ...(z ? { z } : {}), ...(f ? { f } : {}) })
+  const finish = (ws) => { ws['!ref'] = `A1:${enc(ws._maxR, ws._maxC)}`; delete ws._maxR; delete ws._maxC; return ws }
+  const period = `${dmy(report.from)} to ${dmy(report.to)}`
+  const today = dmy(new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10))
+
+  // ---------------- New Shops List ----------------
+  const L = sheet()
+  const headers = ['SL', 'Date Added', 'Time', 'Shop Name', 'Mobile Number', 'Area / Address', 'Route', 'Customer Type',
+    'Added By', 'Added Via', 'Orders', 'First Order Date', 'Status', 'Remarks']
+  put(L, 0, 0, str('ALPHA TRADE LINKS'))
+  put(L, 1, 0, str(`New Shops Added – ${period}`))
+  put(L, 2, 0, str(`Source: Alpha Flow customer records, downloaded ${today}. Times in IST. "Orders" = orders placed up to the download date. Mobile / Area as entered by the sales rep for the shop's first order.`))
+  const HR = 4 // 0-based header row (Excel row 5)
+  headers.forEach((h, c) => put(L, HR, c, str(h)))
+  report.rows.forEach((x, i) => {
+    const r = HR + 1 + i
+    put(L, r, 0, num(x.sl))
+    put(L, r, 1, x.dateYmd ? num(excelSerial(x.dateYmd), 'dd/mm/yyyy') : str(''))
+    put(L, r, 2, x.timeFraction != null ? num(x.timeFraction, 'hh:mm AM/PM') : str(''))
+    put(L, r, 3, str(x.shop))
+    put(L, r, 4, str(x.mobile || 'Not recorded'))   // text, so no 9.8E+09 and no lost digits
+    put(L, r, 5, str(x.area || 'Not recorded'))
+    put(L, r, 6, str(x.route))
+    put(L, r, 7, str(x.type))
+    put(L, r, 8, str(x.addedBy))
+    put(L, r, 9, str(x.addedVia))
+    put(L, r, 10, num(x.orders))
+    put(L, r, 11, x.firstOrderYmd ? num(excelSerial(x.firstOrderYmd), 'dd/mm/yyyy') : str('No order yet'))
+    put(L, r, 12, str(x.status))
+    put(L, r, 13, str(x.remark))
+  })
+  const n = report.rows.length
+  const FIRST = HR + 2, LAST = HR + 1 + n // 1-based Excel rows
+  const totalRow = HR + 1 + n
+  if (n) {
+    put(L, totalRow, 0, num(n, null, `COUNTA(D${FIRST}:D${LAST})`))
+    put(L, totalRow, 3, str('TOTAL'))
+    put(L, totalRow, 10, num(report.summary.orders, null, `SUM(K${FIRST}:K${LAST})`))
+  } else {
+    put(L, HR + 1, 3, str('No new shops in this period.'))
+  }
+  finish(L)
+  L['!merges'] = [0, 1, 2].map((r) => ({ s: { r, c: 0 }, e: { r, c: headers.length - 1 } }))
+  L['!cols'] = [5, 12, 10, 42, 14, 34, 32, 22, 14, 21, 8, 14, 9, 40].map((wch) => ({ wch }))
+  if (n) L['!autofilter'] = { ref: `A${HR + 1}:N${LAST}` }
+  L['!freeze'] = { xSplit: 4, ySplit: HR + 1 }
+
+  // ---------------- Summary ----------------
+  const S = sheet()
+  const LN = "'New Shops List'"
+  const rng = (col) => `${LN}!$${col}$${FIRST}:$${col}$${Math.max(LAST, FIRST)}`
+  const s = report.summary
+  let r = 0
+  put(S, r++, 1, str('ALPHA TRADE LINKS'))
+  put(S, r++, 1, str(`New Shops Report – ${period}`))
+  put(S, r++, 1, str(`Downloaded ${today} · Full list on the "New Shops List" sheet`))
+  r++
+  put(S, r++, 1, str('Key Figures'))
+  put(S, r, 1, str('Measure')); put(S, r++, 2, str('Value'))
+  const totalCell = `C${r + 1}`
+  const kpi = (label, v, f, z) => { put(S, r, 1, str(label)); put(S, r, 2, num(v, z, f)); return `C${++r}` }
+  kpi('Total new shops added', s.total, `COUNTA(${rng('D')})`)
+  kpi('Added by sales reps as new shops', s.byRep, `COUNTIF(${rng('J')},"Sales Rep (new shop)")`)
+  kpi('Added by office / on first order', s.byOffice, `COUNTIF(${rng('J')},"Office / first order")`)
+  const orderedCell = kpi('Shops that have ordered', s.ordered, `COUNTIF(${rng('K')},">0")`)
+  kpi('Shops with no order yet', s.notOrdered, `COUNTIF(${rng('K')},0)`)
+  kpi('Conversion (shops that ordered)', s.conversion, `IF(${totalCell}=0,0,${orderedCell}/${totalCell})`, '0.0%')
+  const ordersCell = kpi('Total orders from these shops', s.orders, `SUM(${rng('K')})`)
+  kpi('Average orders per shop', s.avgOrders, `IF(${totalCell}=0,0,${ordersCell}/${totalCell})`, '0.0')
+  kpi('Rows flagged as possible duplicates', s.flagged, `COUNTIF(${rng('N')},"*duplicate*")+COUNTIF(${rng('N')},"*already existed*")-COUNTIFS(${rng('N')},"*duplicate*",${rng('N')},"*already existed*")`)
+
+  const breakdown = (title, label, groups, col) => {
+    r++
+    put(S, r++, 1, str(title))
+    ;[label, 'New Shops', '% of Total', 'Orders Placed'].forEach((h, i) => put(S, r, 1 + i, str(h)))
+    r++
+    const first = r + 1
+    for (const g of groups) {
+      const row = r + 1
+      put(S, r, 1, str(g.label))
+      put(S, r, 2, num(g.count, null, `COUNTIF(${rng(col)},B${row})`))
+      put(S, r, 3, num(s.total ? g.count / s.total : 0, '0.0%', `IF(${totalCell}=0,0,C${row}/${totalCell})`))
+      put(S, r, 4, num(g.orders, null, `SUMIF(${rng(col)},B${row},${rng('K')})`))
+      r++
+    }
+    const last = r
+    put(S, r, 1, str('Total'))
+    put(S, r, 2, num(s.total, null, groups.length ? `SUM(C${first}:C${last})` : null))
+    put(S, r, 3, num(s.total ? 1 : 0, '0.0%', groups.length ? `SUM(D${first}:D${last})` : null))
+    put(S, r, 4, num(s.orders, null, groups.length ? `SUM(E${first}:E${last})` : null))
+    r++
+  }
+  breakdown('By Sales Representative', 'Added By', report.byAddedBy, 'I')
+  breakdown('By Customer Type', 'Customer Type', report.byType, 'H')
+  breakdown('By Route', 'Route', report.byRoute, 'G')
+
+  // Trend by week / month (date-range formulas on the Date Added column)
+  r++
+  put(S, r++, 1, str(report.periods.length && report.periods[0].label.includes('–') ? 'By Week' : 'By Month'))
+  ;['Period', 'New Shops', '% of Total', 'Orders Placed'].forEach((h, i) => put(S, r, 1 + i, str(h)))
+  r++
+  const pFirst = r + 1
+  for (const p of report.periods) {
+    const row = r + 1
+    const a = excelSerial(p.from), b = excelSerial(p.to)
+    put(S, r, 1, str(p.label))
+    put(S, r, 2, num(p.count, null, `COUNTIFS(${rng('B')},">=${a}",${rng('B')},"<=${b}")`))
+    put(S, r, 3, num(s.total ? p.count / s.total : 0, '0.0%', `IF(${totalCell}=0,0,C${row}/${totalCell})`))
+    put(S, r, 4, num(p.orders, null, `SUMIFS(${rng('K')},${rng('B')},">=${a}",${rng('B')},"<=${b}")`))
+    r++
+  }
+  put(S, r, 1, str('Total'))
+  put(S, r, 2, num(s.total, null, report.periods.length ? `SUM(C${pFirst}:C${r})` : null))
+  put(S, r, 3, num(s.total ? 1 : 0, '0.0%', report.periods.length ? `SUM(D${pFirst}:D${r})` : null))
+  put(S, r, 4, num(s.orders, null, report.periods.length ? `SUM(E${pFirst}:E${r})` : null))
+  r += 2
+  ;[
+    'Notes',
+    '• "Added Via – Office / first order": the shop record was created from the office side or automatically when its first order reached the system.',
+    '• Shop names are shown in capitals and route spellings standardised; no shop is removed.',
+    '• Remarks flag possible duplicates (same name twice, or a name that already existed) and shops with no order yet.'
+  ].forEach((t) => put(S, r++, 1, str(t)))
+  finish(S)
+  S['!merges'] = [0, 1, 2].map((row) => ({ s: { r: row, c: 1 }, e: { r: row, c: 4 } }))
+  S['!cols'] = [2, 44, 13, 12, 15].map((wch) => ({ wch }))
+
+  XLSX.utils.book_append_sheet(wb, S, 'Summary')
+  XLSX.utils.book_append_sheet(wb, L, 'New Shops List')
+  XLSX.writeFile(wb, fileName)
+}

@@ -118,6 +118,9 @@ export default function AdminPriceApprovalReportPage() {
                       <span className={`font-bold text-[9px] uppercase px-2 py-0.5 rounded-full ${isApproved?'bg-emerald-100 text-emerald-700':'bg-red-100 text-red-700'}`}>
                         {r.decision}
                       </span>
+                      {r.decided_at && (
+                        <div className="text-[9px] text-slate-400 mt-0.5 whitespace-nowrap">on {formatDateTimeIST(r.decided_at).split(',')[0]}</div>
+                      )}
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap text-slate-600">{approvedAtLabel(r)}</td>
                     <td className="px-3 py-2 text-slate-500">{REASON_LABELS[r.reason_type]||r.reason_type||'—'}</td>

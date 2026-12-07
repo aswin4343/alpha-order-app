@@ -5,6 +5,7 @@ import { PRICE_APPROVAL_ENABLED } from './featureFlags.js'
 import { buildReplacePayload, buildMergePayload } from './catalogueImport.js'
 import { buildShopApprovalIndex } from './priceApproval.js'
 import { buildTopProductsReport } from './topProductsReport.js'
+import { buildNewCustomersReport } from './newCustomersReport.js'
 
 // Matches BillingDashboard.jsx's own definition — used below to distinguish
 // "viewing the default Today tab" from "explicitly browsing a specific past
@@ -1413,6 +1414,47 @@ export async function loadTopProductsReport(from, to, route = null, salesRepId =
     for (const p of data || []) repNames[p.id] = p.full_name || 'Unnamed rep'
   }
   return buildTopProductsReport(orders, items, repNames)
+}
+
+/**
+ * Data for the New Customers Excel report (v230, Admin Dashboard).
+ * `from`/`to` are 'YYYY-MM-DD', inclusive, in India time: a shop added at
+ * 12:00 AM on `from` or 11:59 PM on `to` is included.
+ * Orders = every non-hidden order the shop has placed up to now.
+ * Mobile / Area come from the shop's first order (intro_phone / intro_area):
+ * the app keeps them there for Billing, never on the customer record.
+ */
+export async function loadNewCustomersReport(from, to) {
+  const [ty, tm, td] = to.split('-').map(Number)
+  const next = new Date(Date.UTC(ty, tm - 1, td + 1)).toISOString().slice(0, 10)
+  const customers = await fetchAllPaged(
+    'customers',
+    'id, shop_name, route, category, ledger_category, created_at, created_by, is_rep_created, is_active',
+    (q) => q.gte('created_at', `${from}T00:00:00+05:30`).lt('created_at', `${next}T00:00:00+05:30`).order('created_at', { ascending: true })
+  )
+  const ids = customers.map((c) => c.id)
+  let orders = []
+  for (let i = 0; i < ids.length; i += 200) {
+    // eslint-disable-next-line no-await-in-loop
+    const chunk = await fetchAllPaged(
+      'orders',
+      // All orders incl. hidden: hidden ones are not counted, but a shop's
+      // mobile/area may sit only on its first (later hidden) order.
+      'customer_id, order_date, created_at, hidden, intro_phone, intro_area',
+      (q) => q.in('customer_id', ids.slice(i, i + 200))
+    )
+    orders = orders.concat(chunk)
+  }
+  const creatorIds = [...new Set(customers.map((c) => c.created_by).filter(Boolean))]
+  const creatorNames = {}
+  for (let i = 0; i < creatorIds.length; i += 200) {
+    // eslint-disable-next-line no-await-in-loop
+    const { data } = await supabase.from('profiles').select('id, full_name').in('id', creatorIds.slice(i, i + 200))
+    for (const p of data || []) creatorNames[p.id] = p.full_name || '—'
+  }
+  // Every customer name (any date) — to flag a "new" shop whose name already existed.
+  const allNames = await fetchAllPaged('customers', 'id, shop_name, created_at', (q) => q.order('created_at', { ascending: true }))
+  return buildNewCustomersReport({ customers, orders, creatorNames, allNames, from, to })
 }
 
 // ---------------------------------------------------------------------------
@@ -5216,6 +5258,49 @@ export async function loadPendingApprovalBills({ salesRepId } = {}) {
  * @param {object} adminUser      { id, full_name }
  * @param {object} reasonPayload  { reasonType, competitorName?, otherReason? }
  */
+/**
+ * Write one price_approval_history row (v232).
+ * • If the live table lacks a column the payload carries (PGRST204 / 42703),
+ *   that field is dropped and the row is saved anyway, with a console warning —
+ *   never silently losing the whole row (the v227–v231 bug: every approval row
+ *   was rejected because of approved_price_version).
+ * • If the order line already has a history row (unique order_item_id), that
+ *   row is updated to the latest decision, as before.
+ * Returns true when a row was written.
+ */
+const HISTORY_UPDATE_KEYS = ['decision', 'decided_by', 'decided_by_id', 'decided_at', 'approved_price',
+  'approved_price_version', 'reason_type', 'competitor_name', 'other_reason', 'rejection_reason']
+function historyMissingColumn(error) {
+  if (!error || (error.code !== 'PGRST204' && error.code !== '42703')) return null
+  const msg = `${error.message || ''} ${error.details || ''}`
+  const m = msg.match(/'([a-z_0-9]+)' column/i) || msg.match(/column "?([a-z_0-9]+)"?/i)
+  return m ? m[1] : null
+}
+async function writeApprovalHistory(payload) {
+  let row = { ...payload }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const { error } = await supabase.from('price_approval_history').insert(row)
+    if (!error) return true
+    if (error.code === '23505' && row.order_item_id != null) {
+      let patch = Object.fromEntries(Object.entries(row).filter(([k]) => HISTORY_UPDATE_KEYS.includes(k)))
+      for (let a = 0; a < 5; a++) {
+        const { error: upErr } = await supabase.from('price_approval_history').update(patch).eq('order_item_id', row.order_item_id)
+        if (!upErr) return true
+        const col = historyMissingColumn(upErr)
+        if (!col || !(col in patch)) { console.error('[approval history] update failed:', upErr); return false }
+        console.warn(`[approval history] column "${col}" missing in database — saved without it. Run sql/76.`)
+        const { [col]: _drop, ...rest } = patch; patch = rest
+      }
+      return false
+    }
+    const col = historyMissingColumn(error)
+    if (!col || !(col in row)) { console.error('[approval history] insert failed:', error); return false }
+    console.warn(`[approval history] column "${col}" missing in database — saved without it. Run sql/76.`)
+    const { [col]: _drop, ...rest } = row; row = rest
+  }
+  return false
+}
+
 export async function approveBill(orderId, itemOverrides, adminUser, reasonPayload = {}) {
   const now = new Date().toISOString()
 
@@ -5224,7 +5309,7 @@ export async function approveBill(orderId, itemOverrides, adminUser, reasonPaylo
   const [{ data: orderRow }, { data: pendingItems, error: fetchErr }] = await Promise.all([
     supabase.from('orders').select('customer_id').eq('id', orderId).maybeSingle(),
     supabase.from('order_items')
-      .select('id, unit_price, qty')
+      .select('id, product_name, unit_price, normal_price, qty, unit, price_type, approved_price_version')
       .eq('order_id', orderId)
       .eq('approval_status', 'pending')
       .neq('removed', true)
@@ -5234,7 +5319,9 @@ export async function approveBill(orderId, itemOverrides, adminUser, reasonPaylo
 
   // 2. Approve ALL pending items at their requested price (unit_price)
   if (pendingItems && pendingItems.length > 0) {
-    await supabase.from('order_items').update({
+    // v232: check the result. Previously an error here was ignored and the
+    // order was still released to Billing with its lines left pending.
+    const { error: approveErr } = await supabase.from('order_items').update({
       approval_status: 'approved',
       approved_by: adminUser?.full_name || null,
       approved_by_id: adminUser?.id || null,
@@ -5244,6 +5331,7 @@ export async function approveBill(orderId, itemOverrides, adminUser, reasonPaylo
       approval_competitor_name: reasonPayload.competitorName || null,
       approval_other_reason: reasonPayload.otherReason || null
     }).eq('order_id', orderId).eq('approval_status', 'pending')
+    if (approveErr) throw approveErr
 
     // Shop-specific approval records (product + customer + revision + price)
     // are written by the database trigger order_items_record_approval
@@ -5300,9 +5388,7 @@ export async function approveBill(orderId, itemOverrides, adminUser, reasonPaylo
         const { data: prof } = await supabase.from('profiles').select('full_name').eq('id', ord.sales_rep_id).maybeSingle()
         repName = prof?.full_name || null
       }
-      await supabase.from('price_approval_history').insert({
-        order_id: orderId,
-        product_name: `[ORDER APPROVED] ${ord.shop_name || '—'}`,
+      const common = {
         shop_name: ord.shop_name, route: ord.route,
         sales_rep_name: repName, order_date: ord.order_date,
         decision: 'approved',
@@ -5312,7 +5398,22 @@ export async function approveBill(orderId, itemOverrides, adminUser, reasonPaylo
         reason_type: reasonPayload.reasonType || null,
         competitor_name: reasonPayload.competitorName || null,
         other_reason: reasonPayload.otherReason || null
-      })
+      }
+      await writeApprovalHistory({ order_id: orderId, product_name: `[ORDER APPROVED] ${ord.shop_name || '—'}`, ...common })
+      // v232: one row per product, so whole-bill approvals show their
+      // products and prices in Approval History like single approvals do.
+      for (const it of pendingItems || []) {
+        // eslint-disable-next-line no-await-in-loop
+        await writeApprovalHistory({
+          ...common,
+          order_item_id: it.id, order_id: orderId,
+          product_name: it.product_name,
+          normal_price: it.normal_price, requested_price: it.unit_price,
+          approved_price: it.unit_price,
+          qty: it.qty, unit: it.unit, price_type: it.price_type,
+          ...(it.approved_price_version != null ? { approved_price_version: it.approved_price_version } : {})
+        })
+      }
     }
   } catch (e) { console.error('[approveBill] audit history (non-fatal):', e) }
 }
@@ -5616,32 +5717,7 @@ export async function approveSpecialPrice(itemId, adminName, adminId, reasonPayl
         // staleness can be audited even from the history table
         ...(priceVer != null ? { approved_price_version: priceVer } : {})
       }
-      const { error: histErr1 } = await supabase.from('price_approval_history').insert(histPayload)
-      if (histErr1) {
-        // If unique constraint violation (item already has a history row from a
-        // previous approval attempt or backfill), update instead of insert so the
-        // audit log always reflects the latest decision.
-        if (histErr1.code === '23505') {
-          const { error: histErr2 } = await supabase
-            .from('price_approval_history')
-            .update({
-              decision: histPayload.decision,
-              decided_by: histPayload.decided_by,
-              decided_by_id: histPayload.decided_by_id,
-              decided_at: histPayload.decided_at,
-              approved_price: histPayload.approved_price,
-              reason_type: histPayload.reason_type,
-              competitor_name: histPayload.competitor_name,
-              other_reason: histPayload.other_reason,
-              ...(priceVer != null ? { approved_price_version: priceVer } : {})
-            })
-            .eq('order_item_id', it.id)
-          if (histErr2) console.error('[ITEM APPROVAL] price_approval_history update after conflict failed:', histErr2)
-          else console.log('[ITEM APPROVAL] price_approval_history updated (was duplicate):', it.id)
-        } else {
-          console.error('[ITEM APPROVAL] price_approval_history insert failed:', histErr1)
-        }
-      }
+      await writeApprovalHistory(histPayload)
 
       // Shop-specific approval (product + customer + revision + price) is
       // recorded by the database trigger order_items_record_approval
@@ -5805,7 +5881,12 @@ async function isApprovalEnabled() {
 }
 
 export async function loadApprovalHistory({ fromDate, toDate, repName } = {}) {
-  let q = supabase.from('price_approval_history').select('*').order('created_at', { ascending: false }).limit(500)
+  // v232: newest DECISION first (decided_at), so rows restored by sql/76 and
+  // late edits sit where they happened; created_at breaks ties.
+  let q = supabase.from('price_approval_history').select('*')
+    .order('decided_at', { ascending: false, nullsFirst: false })
+    .order('created_at', { ascending: false })
+    .limit(2000)
   if (fromDate) q = q.gte('order_date', fromDate)
   if (toDate)   q = q.lte('order_date', toDate)
   if (repName)  q = q.eq('sales_rep_name', repName)

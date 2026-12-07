@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useAuth } from '../context/AuthContext.jsx'
-import { loadAdminDashboard, loadSalesTrend, loadTopProducts, loadTopProductsReport, listAllRoutes, listSalespeople } from '../utils/cloudSync.js'
-import { exportTopProductsExcel } from '../utils/excel.js'
+import { loadAdminDashboard, loadSalesTrend, loadTopProducts, loadTopProductsReport, loadNewCustomersReport, listAllRoutes, listSalespeople } from '../utils/cloudSync.js'
+import { exportTopProductsExcel, exportNewCustomersExcel } from '../utils/excel.js'
 import ReportPanel from '../components/ReportPanel.jsx'
 import SalesTrendChart from '../components/SalesTrendChart.jsx'
 import TopProductsChart from '../components/TopProductsChart.jsx'
@@ -100,6 +100,87 @@ function StatusDonut({ stages, total }) {
   )
 }
 
+
+// ── New Customers report (v230) ────────────────────────────────────────────
+// Date range in India time. Defaults to LAST month (the monthly report).
+function istToday() {
+  return new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)
+}
+function monthRange(offset) {
+  const [y, m] = istToday().split('-').map(Number)
+  const first = new Date(Date.UTC(y, m - 1 + offset, 1))
+  const last = new Date(Date.UTC(y, m + offset, 0))
+  const today = istToday()
+  const lastStr = last.toISOString().slice(0, 10)
+  return { from: first.toISOString().slice(0, 10), to: lastStr > today ? today : lastStr }
+}
+
+function NewCustomersReportCard() {
+  const init = monthRange(-1)
+  const [from, setFrom] = useState(init.from)
+  const [to, setTo] = useState(init.to)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const today = istToday()
+  const setRange = (r) => { setFrom(r.from); setTo(r.to); setMsg('') }
+  const isRange = (r) => r.from === from && r.to === to
+
+  const download = async () => {
+    if (busy || !from || !to || from > to) return
+    setBusy(true); setMsg('')
+    try {
+      const report = await loadNewCustomersReport(from, to)
+      if (!report.rows.length) { setMsg('No new shops were added in this period.'); return }
+      await exportNewCustomersExcel(report, `New_Shops_${from}_to_${to}.xlsx`)
+      setMsg(`Downloaded: ${report.rows.length} new shop${report.rows.length === 1 ? '' : 's'}.`)
+    } catch (e) {
+      console.error(e)
+      setMsg('Could not create the report: ' + (e.message || 'unknown error'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const chip = (label, r) => (
+    <button
+      key={label}
+      onClick={() => setRange(r)}
+      className={`text-xs font-semibold rounded-lg border px-2.5 py-1 ${isRange(r) ? 'bg-brand-600 border-brand-600 text-white' : 'border-slate-200 text-slate-600 bg-white active:bg-slate-50'}`}
+    >
+      {label}
+    </button>
+  )
+
+  return (
+    <div className="rounded-2xl bg-white shadow-card border border-slate-100 p-4 mb-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <div>
+          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide">New Customers Report</p>
+          <p className="text-[11px] text-slate-400">Shops added in the period, with sales rep, route, type, orders and duplicate checks.</p>
+        </div>
+        <div className="flex gap-2">
+          {chip('Last Month', monthRange(-1))}
+          {chip('This Month', monthRange(0))}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <input type="date" value={from} max={to || today} onChange={(e) => { setFrom(e.target.value); setMsg('') }}
+          className="rounded-lg border border-slate-200 px-2 py-1.5 text-sm" />
+        <span className="text-slate-400 text-sm">to</span>
+        <input type="date" value={to} min={from} max={today} onChange={(e) => { setTo(e.target.value); setMsg('') }}
+          className="rounded-lg border border-slate-200 px-2 py-1.5 text-sm" />
+        <button
+          onClick={download}
+          disabled={busy || !from || !to || from > to}
+          className="rounded-lg bg-brand-600 text-white px-3 py-1.5 text-sm font-semibold disabled:opacity-50"
+        >
+          {busy ? 'Preparing…' : '⬇ Download Excel'}
+        </button>
+      </div>
+      {msg && <p className="text-xs text-slate-500 mt-2">{msg}</p>}
+    </div>
+  )
+}
 
 export default function AdminDashboard({ onOpenProducts, onOpenSalespeople, onOpenAnnounce, onOpenVerified, embedded }) {
   const { profile, signOut } = useAuth()
@@ -402,6 +483,8 @@ export default function AdminDashboard({ onOpenProducts, onOpenSalespeople, onOp
                 )}
               </div>
             </div>
+
+            <NewCustomersReportCard />
 
             {/* Management tools — row on desktop, stacked on mobile */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4">
