@@ -4,7 +4,7 @@ import { schemeBadge, calculateScheme, netRate } from '../utils/schemes.js'
 import { availableUnits, unitOptionLabel, toPieces } from '../utils/packaging.js'
 import { inventoryStatus, STATUS_DOT } from '../utils/inventoryStatus.js'
 import { productPriceChangedYesterday } from '../utils/cloudSync.js'
-import { priceInList, samePrice } from '../utils/priceApproval.js'
+import { priceInList, samePrice, repSetPrice, formatRupee, approvedForDefault, toPaise } from '../utils/priceApproval.js'
 
 const UNITS = ['Piece', 'Box']
 
@@ -166,7 +166,7 @@ const PRICE_CHANGED_RECENT_DAYS = 7
  *   itself so OrderPage (which owns items[]) can mark the line and run
  *   checkViolations consistently.
  */
-function PriceSelector({ product, override, onOverride, lastPrice, lastPriceVersion, approvedPrices = [], defaultPriceType, onRemoveProduct, onRequestApproval, schemeOnly, boxMode }) {
+function PriceSelector({ product, override, onOverride, lastPrice, lastPriceVersion, approvedPrices = [], defaultPriceType, onRemoveProduct, onRequestApproval, schemeOnly, boxMode, priceSetElsewhere = false, unit = 'Piece' }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   // Warning modal state: shown when rep selects LAST price but the official
@@ -223,19 +223,30 @@ function PriceSelector({ product, override, onOverride, lastPrice, lastPriceVers
   // then WHOLESALE, then first available. The rep can still override any of it.
   const preferred = defaultPriceType || 'RETAIL'
   const has = (t) => options.some((o) => o.type === t)
-  const defaultType = has('LAST')
-    ? 'LAST'
-    : (has(preferred) ? preferred : (has('WHOLESALE') ? 'WHOLESALE' : (baseOptions[0] || options[0]).type))
+  // v233 default (same rule as OrderPage via defaultShopPrice): this shop's
+  // most recently approved price first, else Last Price, else category RP/WP.
+  const preferredApproved = approvedForDefault(approvedPrices, unit)[0]   // Piece lines only
+  const defaultType = preferredApproved != null
+    ? (lastPrice != null && samePrice(lastPrice, preferredApproved) ? 'LAST' : 'APPROVED')
+    : has('LAST')
+      ? 'LAST'
+      : (has(preferred) ? preferred : (has('WHOLESALE') ? 'WHOLESALE' : (baseOptions[0] || options[0]).type))
   // boxMode: the LAST chip is offered as an alternative to the EditableBoxTag (WP),
   // but WP is the actual billing price when no override is set. The LAST chip starts
   // INACTIVE — the rep must explicitly tap it to select it. Without this, the schemeOnly
   // PriceSelector in Box mode would auto-default activeType='LAST' (the only option it
   // shows) and fire the approval banner even when the rep hasn't selected Last at all.
+  // priceSetElsewhere: the rep set this line's price on the card itself (BR /
+  // NR / scheme off) — then no chip here is what gets billed, so none is
+  // highlighted. Before v233 the Last chip stayed highlighted while the order
+  // billed a different price.
   const activeType = boxMode
     ? (override?.priceType || null)   // null = nothing active in box mode
-    : (override?.priceType || defaultType)
+    : (override?.priceType || (priceSetElsewhere ? null : defaultType))
   const isCustom = activeType === 'CUSTOM'
-  const activeOption = options.find((o) => o.type === activeType)
+  const activeOption = activeType === 'APPROVED'
+    ? options.find((o) => o.type === 'APPROVED' && samePrice(o.value, preferredApproved))
+    : options.find((o) => o.type === activeType)
   const finalRate = isCustom
     ? (override?.finalRate ?? activeOption?.value)
     : (activeOption?.value ?? options[0].value)
@@ -401,7 +412,7 @@ function PriceSelector({ product, override, onOverride, lastPrice, lastPriceVers
     <div className="flex flex-wrap items-center gap-1">
       {options.map((o) => {
         const isActive = o.type === 'APPROVED'
-          ? (isCustom && samePrice(finalRate, o.value))
+          ? ((isCustom && samePrice(finalRate, o.value)) || (activeType === 'APPROVED' && samePrice(o.value, preferredApproved)))
           : (!isCustom && activeType === o.type)
         // Show amber ⚠ on LAST chip when approval is needed for this price.
         // Three conditions trigger it (matching selectType above):
@@ -628,6 +639,60 @@ function PriceSelector({ product, override, onOverride, lastPrice, lastPriceVers
  * Product row. Scheme products show BR/NR; all others show RP/WP.
  * Layout is tuned for one-hand use on a phone.
  */
+// ── v234: LOCKED shop price ───────────────────────────────────────────────
+// Shown instead of every price control (chips, BR/NR, Box rate) when this shop
+// has an Admin-approved price for the product at the current master price.
+// The rep cannot pick another price; "Request new price" sends a different
+// price to Admin (the line is held for approval). If Admin approves it, it
+// becomes the shop's new locked price. An Excel price update releases the lock.
+function LockedShopPrice({ product, lockedPrice, override, onOverride }) {
+  const [editing, setEditing] = useState(false)
+  const [val, setVal] = useState('')
+  const requesting = override?.priceType === 'REQUEST' && override?.finalRate != null
+    && !samePrice(override.finalRate, lockedPrice)
+  const cancel = () => onOverride(product.id, { priceType: null, finalRate: null })
+  const send = () => {
+    const n = parseFloat(val)
+    if (!(n > 0) || toPaise(n) === toPaise(lockedPrice)) return
+    onOverride(product.id, { priceType: 'REQUEST', finalRate: Math.round(n * 100) / 100 })
+    setEditing(false)
+  }
+  return (
+    <div className="w-full mt-1">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className={`text-[11px] leading-none font-bold px-2 py-1 rounded-md border ${requesting ? 'bg-white border-emerald-300 text-emerald-700 line-through' : 'bg-emerald-600 border-emerald-600 text-white'}`}>
+          🔒 Approved {formatRupee(lockedPrice)}
+        </span>
+        {requesting ? (
+          <>
+            <span className="text-[11px] leading-none font-bold px-2 py-1 rounded-md border bg-amber-50 border-amber-300 text-amber-800">
+              Requested {formatRupee(override.finalRate)} · needs Admin approval
+            </span>
+            <button type="button" onClick={cancel} className="text-[10px] font-semibold text-slate-500 underline">Cancel request</button>
+          </>
+        ) : editing ? (
+          <span className="inline-flex items-center gap-1">
+            <input
+              type="number" inputMode="decimal" min="0" step="0.01" autoFocus
+              value={val} onChange={(e) => setVal(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') send(); if (e.key === 'Escape') setEditing(false) }}
+              placeholder="New price"
+              className="w-20 text-[11px] px-1.5 py-1 rounded-md border border-slate-300"
+            />
+            <button type="button" onClick={send} className="text-[10px] font-bold px-2 py-1 rounded-md bg-amber-500 text-white">Request</button>
+            <button type="button" onClick={() => setEditing(false)} className="text-[10px] font-semibold text-slate-500 underline">Cancel</button>
+          </span>
+        ) : (
+          <button type="button" onClick={() => { setVal(''); setEditing(true) }} className="text-[10px] font-semibold text-brand-700 underline">
+            Request new price
+          </button>
+        )}
+      </div>
+      <p className="text-[10px] text-slate-400 mt-1">Locked for this shop until the next price update.</p>
+    </div>
+  )
+}
+
 function ProductCard({ product, qty, unit, onQty, onUnit, override, onOverride, lastPrice, lastPriceVersion, approvedPrices, defaultPriceType, inventory, onRemoveProduct, onRequestApproval }) {
   const selected = qty > 0
   const units = availableUnits(product)
@@ -701,7 +766,9 @@ function ProductCard({ product, qty, unit, onQty, onUnit, override, onOverride, 
         {/* MRP — shown only when a value exists (no placeholder otherwise). */}
         <Tag label="MRP" value={product.mrp} />
 
-        {hasScheme ? (
+        {approvedPrices?.length > 0 ? (
+          <LockedShopPrice product={product} lockedPrice={approvedPrices[0]} override={override} onOverride={onOverride} />
+        ) : hasScheme ? (
           <>
             {boxSelected ? (
               // BOX on a scheme product: the line bills at the master
@@ -776,6 +843,8 @@ function ProductCard({ product, qty, unit, onQty, onUnit, override, onOverride, 
                 onRemoveProduct={onRemoveProduct}
                 onRequestApproval={onRequestApproval}
                 schemeOnly
+                priceSetElsewhere={repSetPrice(override, product, unit)}
+                unit={unit}
               />
             )}
           </>
@@ -810,7 +879,7 @@ function ProductCard({ product, qty, unit, onQty, onUnit, override, onOverride, 
             )}
           </>
         ) : (
-          <PriceSelector product={product} override={override} onOverride={onOverride} lastPrice={lastPrice} lastPriceVersion={lastPriceVersion} approvedPrices={approvedPrices} defaultPriceType={defaultPriceType} onRemoveProduct={onRemoveProduct} onRequestApproval={onRequestApproval} />
+          <PriceSelector product={product} override={override} onOverride={onOverride} lastPrice={lastPrice} lastPriceVersion={lastPriceVersion} approvedPrices={approvedPrices} defaultPriceType={defaultPriceType} onRemoveProduct={onRemoveProduct} onRequestApproval={onRequestApproval} priceSetElsewhere={repSetPrice(override, product, unit)} unit={unit} />
         )}
       </div>
 

@@ -15,8 +15,11 @@
 --      order line that has no history row (built from order_items + orders),
 --      and updates a line's older 'rejected' row when it was later approved.
 --   3. Restored rows get decided_at = the approval time the app saved on the
---      order line, and approved_at = NULL ("—"), because the server-side
---      approval time was never recorded for them (rule from migration 75).
+--      order line, or — for old lines approved before that was saved — the
+--      bill's approval time (orders.bill_approved_at). Lines with neither are
+--      skipped (decided_at is required and no time is invented); the script
+--      reports how many. approved_at = NULL ("—"): the server-side approval
+--      time was never recorded for these rows (rule from migration 75).
 --   Nothing is deleted; existing history rows are only updated in case 2.
 -- =============================================================================
 
@@ -34,7 +37,8 @@ begin
     ('order_items','price_type'), ('order_items','unit'),
     ('order_items','approval_reason_type'), ('order_items','approval_competitor_name'),
     ('order_items','approval_other_reason'), ('order_items','approved_price_version'),
-    ('orders','sales_rep_id'), ('orders','shop_name'), ('orders','route'), ('orders','order_date')
+    ('orders','sales_rep_id'), ('orders','shop_name'), ('orders','route'), ('orders','order_date'),
+    ('orders','bill_approved_at')
   ) as v(t, c)
   where not exists (select 1 from information_schema.columns
                     where table_schema='public' and table_name=v.t and column_name=v.c);
@@ -63,7 +67,7 @@ update public.price_approval_history h
      set decision        = 'approved',
          decided_by      = oi.approved_by,
          decided_by_id   = oi.approved_by_id,
-         decided_at      = oi.approved_at,
+         decided_at      = coalesce(oi.approved_at, o.bill_approved_at),
          approved_price  = coalesce(oi.approved_price, oi.unit_price),
          approved_price_version = oi.approved_price_version,
          reason_type     = oi.approval_reason_type,
@@ -71,10 +75,12 @@ update public.price_approval_history h
          other_reason    = oi.approval_other_reason,
          approved_at     = null
     from public.order_items oi
+    join public.orders o on o.id = oi.order_id
    where h.order_item_id = oi.id
      and oi.approval_status = 'approved'
+     and coalesce(oi.approved_at, o.bill_approved_at) is not null
      and h.decision is distinct from 'approved'
-     and (h.decided_at is null or oi.approved_at is null or oi.approved_at > h.decided_at);
+     and (h.decided_at is null or coalesce(oi.approved_at, o.bill_approved_at) > h.decided_at);
 
 -- 2b. Approved lines with no history row at all.
 insert into public.price_approval_history
@@ -85,14 +91,27 @@ insert into public.price_approval_history
    approved_price, approved_price_version, approved_at)
 select oi.id, oi.order_id, oi.product_name, o.shop_name, o.route, p.full_name,
        oi.normal_price, oi.unit_price, oi.qty, oi.unit, oi.price_type, o.order_date,
-       'approved', oi.approved_by, oi.approved_by_id, oi.approved_at,
+       'approved', oi.approved_by, oi.approved_by_id, coalesce(oi.approved_at, o.bill_approved_at),
        oi.approval_reason_type, oi.approval_competitor_name, oi.approval_other_reason,
        coalesce(oi.approved_price, oi.unit_price), oi.approved_price_version, null
 from public.order_items oi
 join public.orders o on o.id = oi.order_id
 left join public.profiles p on p.id = o.sales_rep_id
 where oi.approval_status = 'approved'
+  and coalesce(oi.approved_at, o.bill_approved_at) is not null
   and not exists (select 1 from public.price_approval_history h where h.order_item_id = oi.id);
+
+-- Report lines that could not be restored (no approval time recorded anywhere).
+do $$
+declare v_skipped integer;
+begin
+  select count(*) into v_skipped
+  from public.order_items oi join public.orders o on o.id = oi.order_id
+  where oi.approval_status = 'approved'
+    and oi.approved_at is null and o.bill_approved_at is null
+    and not exists (select 1 from public.price_approval_history h where h.order_item_id = oi.id);
+  raise notice '% approved line(s) skipped: no approval time recorded anywhere (old data).', v_skipped;
+end $$;
 
 alter table public.price_approval_history enable trigger price_approval_history_approved_at;
 

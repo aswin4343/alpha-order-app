@@ -469,7 +469,9 @@ export async function saveCloudOrder({ customer, brand, userId, items, location,
       unit_price: effectivePrice,
       scheme_applied: schemeSnapshot === 'No scheme' ? null : schemeSnapshot,
       normal_price: i.normalPrice ?? null,
-      is_special_price: isSpecial,
+      // v234: a "Request new price" line on a locked shop price is always a
+      // special price that Admin must decide, even at the normal price.
+      is_special_price: isSpecial || !!i.priceRequest,
       // Admin approval gate (spec: ANY deviation from MRP/RP/WP requires
       // sign-off; ONLY this line is held, the rest of the order is unaffected
       // and proceeds through Billing normally). Ordinary lines get null —
@@ -479,7 +481,8 @@ export async function saveCloudOrder({ customer, brand, userId, items, location,
       // shop_price_approvals holds an approval for THIS shop + product + current
       // master price revision + this exact price. The database trigger re-checks
       // it on insert and forces 'pending' if it is not really valid.
-      approval_status: (_runtimeApprovalEnabled !== false && PRICE_APPROVAL_ENABLED && isSpecial && !i.hasShopApproval) ? 'pending' : null,
+      approval_status: (_runtimeApprovalEnabled !== false && PRICE_APPROVAL_ENABLED &&
+        (i.priceRequest || (isSpecial && !i.hasShopApproval))) ? 'pending' : null,
       scheme_enabled: i.schemeEnabled !== false,
       // Selected Price Type (WHOLESALE | RETAIL | MRP | CUSTOM) alongside the
       // Final Rate above (unit_price) — stored together so Billing/invoicing
@@ -866,7 +869,7 @@ export async function loadShopPriceApprovals(customerId) {
   try {
     const { data, error } = await supabase
       .from('shop_price_approvals')
-      .select('product_id, price_revision_id, revision_number, approved_price, status')
+      .select('product_id, price_revision_id, revision_number, approved_price, status, approved_at')
       .eq('customer_id', id)
       .eq('status', 'approved')
     if (error) {
@@ -4039,7 +4042,7 @@ export async function updateCloudOrder(orderId, { items, userId, isApprovalReque
     // - If rep requested approval AND this item is special → 'pending'
     // - If the item is NOT special → null (normal item, no approval needed)
     // - If rep did NOT request approval → preserve whatever was already set (don't regress)
-    const approvalStatusForItem = (approvalEnabled && isApprovalRequest && isSpecial && !i.hasShopApproval) ? 'pending' : null
+    const approvalStatusForItem = (approvalEnabled && (i.priceRequest || (isApprovalRequest && isSpecial && !i.hasShopApproval))) ? 'pending' : null
 
     const ex = exMap.get(key)
     if (ex) {
@@ -4054,7 +4057,8 @@ export async function updateCloudOrder(orderId, { items, userId, isApprovalReque
         // staleness if the product's version bumps again after this edit.
         approved_price_version: i.priceVersion ?? null
       }
-      if (isApprovalRequest) {
+      if (isApprovalRequest || (approvalEnabled && i.priceRequest)) {
+        // v234: a "Request new price" line is always a fresh request.
         // Only set approval fields when rep is explicitly requesting approval —
         // a plain edit (no approval modal) must not accidentally overwrite
         // approval_status on items that are already approved/rejected.
@@ -4089,7 +4093,7 @@ export async function updateCloudOrder(orderId, { items, userId, isApprovalReque
         gst_percent: i.gst ?? null,
         hsn: i.hsn ?? null,
         scheme_enabled: i.schemeEnabled !== false,
-        approval_status: (approvalEnabled && isApprovalRequest && isSpecial && !i.hasShopApproval) ? 'pending' : null,
+        approval_status: (approvalEnabled && (i.priceRequest || (isApprovalRequest && isSpecial && !i.hasShopApproval))) ? 'pending' : null,
         // Price version at the time of edit — same as saveCloudOrder
         approved_price_version: i.priceVersion ?? null
       }

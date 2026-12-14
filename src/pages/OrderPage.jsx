@@ -39,7 +39,7 @@ function defaultPriceValueFor(p, pref) {
   return null
 }
 import { SearchIcon, CloseIcon, SettingsIcon, ReturnIcon, ChartIcon, BellIcon } from '../components/Icons.jsx'
-import { currentLastPriceEntry, approvedPricesFor, isShopApproved } from '../utils/priceApproval.js'
+import { currentLastPriceEntry, approvedPricesFor, isShopApproved, repSetPrice, defaultShopPrice, approvedForDefault, lockedPriceFor, lockedLinePrice, samePrice } from '../utils/priceApproval.js'
 import { buildOrderMessage, buildVisitMessage, buildWhatsappUrl } from '../utils/whatsapp.js'
 import VisitStatus from '../components/VisitStatus.jsx'
 import EnablePushBanner from '../components/EnablePushBanner.jsx'
@@ -524,17 +524,29 @@ export default function OrderPage({ onOpenSettings, onOpenReturns, onOpenPerform
             // RETAIL) — so the order data matches what the card shows. Falls
             // back through available prices if the preferred one is missing for
             // this product. Scheme products (base/net overrides) are unaffected.
-            priceType: priceOverrides[id]?.priceType || (priceOverrides[id]
-              ? null // legacy override present (base/net/etc, e.g. a scheme product) — no explicit type
+            // v233: only a REAL price choice by the rep (repSetPrice) stops the
+            // default; leftovers like "Scheme: ON" no longer do. The default is
+            // the shop's approved price, else its Last Price, else RP/WP —
+            // exactly what ProductCard highlights (defaultShopPrice).
+            // v234: a locked shop price (or a request to change it) is a CUSTOM rate.
+            priceType: lockedPriceFor(approvalIndex, p) != null ? 'CUSTOM' : priceOverrides[id]?.priceType || (repSetPrice(priceOverrides[id], p, enteredUnit)
+              ? null // rep set the price on the card (BR / NR / scheme off / box rate)
               : (() => {
+                  const d = defaultShopPrice(approvedForDefault(approvedPricesFor(approvalIndex, p), enteredUnit), currentLastPriceEntry(lastPrices, p, enteredUnit)?.price)
+                  if (d) return d.type === 'APPROVED' ? 'CUSTOM' : 'LAST'
                   // Mirror PriceSelector's defaultType: LAST wins when a last price exists.
                   // Use unit-aware key first (e.g. "PRODUCT NAME||Piece"), fall back to
                   // plain name key for legacy rows that pre-date unit storage.
-                  // A Last Price from an older master price revision is not offered.
-                  const lpEntry = currentLastPriceEntry(lastPrices, p, enteredUnit)
-                  return lpEntry?.price != null ? 'LAST' : defaultPriceTypeFor(p, defaultPriceType)
+                  return defaultPriceTypeFor(p, defaultPriceType)
                 })()),
             finalSellingPrice: (() => {
+              // v234 LOCK: this shop has an Admin-approved price for this product
+              // at the current master price → it is the price, in every unit,
+              // until the next Excel price update. Only a "Request new price"
+              // (sent to Admin) bills something else.
+              const locked = lockedPriceFor(approvalIndex, p)
+              if (locked != null) return lockedLinePrice(priceOverrides[id], locked)
+
               // When the rep has set an explicit finalRate override (via chip click
               // or inline banner), use it directly — highest priority.
               if (priceOverrides[id]?.finalRate != null) return priceOverrides[id].finalRate
@@ -559,11 +571,12 @@ export default function OrderPage({ onOpenSettings, onOpenReturns, onOpenPerform
               // retail/wholesale price instead of the displayed last price, causing
               // isSpecial=false and suppressing the approval request entirely.
               // Use unit-aware key first; fall back to plain name for legacy rows.
-              if (priceOverrides[id] == null) {  // no override of any kind
-                // Reset after a price revision: an older Last Price never overrides
-                // the new master price.
-                const lpEntry = currentLastPriceEntry(lastPrices, p, enteredUnit)
-                if (lpEntry?.price != null) return lpEntry.price
+              // v233: same rule as the card — unless the rep really set a price,
+              // use this shop's approved price, else its Last Price (both only
+              // at the current master price revision).
+              if (!repSetPrice(priceOverrides[id], p, enteredUnit)) {
+                const d = defaultShopPrice(approvedForDefault(approvedPricesFor(approvalIndex, p), enteredUnit), currentLastPriceEntry(lastPrices, p, enteredUnit)?.price)
+                if (d) return d.price
               }
 
               // No override, no last price — use the category-driven default
@@ -576,6 +589,13 @@ export default function OrderPage({ onOpenSettings, onOpenReturns, onOpenPerform
             // customer's default (WP for wholesale, RP otherwise) is not falsely
             // flagged as special.
             normalPrice: defaultPriceValueFor(p, defaultPriceType),
+            // v234: locked shop price (null = none) and whether this line is a
+            // "Request new price" that must go to Admin.
+            lockedPrice: lockedPriceFor(approvalIndex, p),
+            priceRequest: lockedPriceFor(approvalIndex, p) != null
+              && priceOverrides[id]?.priceType === 'REQUEST'
+              && priceOverrides[id]?.finalRate != null
+              && !samePrice(priceOverrides[id].finalRate, lockedPriceFor(approvalIndex, p)),
             // Box unit flag: when the rep selected "Box" as the unit, the line
             // bills at Wholesale Price automatically. This is a valid business
             // rule (box qty = wholesale) that must NOT trigger Admin approval
@@ -637,7 +657,7 @@ export default function OrderPage({ onOpenSettings, onOpenReturns, onOpenPerform
           // Quantity unchanged or reduced from the original — not an add-on.
           return [{ id, name: p.name, qty, unit, ...entry, isAddon: false, ...priceFields }]
         }),
-    [quantities, units, productMap, originalQtyById, priceOverrides, defaultPriceType, lastPrices]
+    [quantities, units, productMap, originalQtyById, priceOverrides, defaultPriceType, lastPrices, approvalIndex]
   )
 
   // Only treat as an add-on order if a previous order was loaded AND at least
@@ -1080,6 +1100,15 @@ export default function OrderPage({ onOpenSettings, onOpenReturns, onOpenPerform
       const ep = i.finalSellingPrice != null ? i.finalSellingPrice : null
       if (ep == null) continue
       const product = productMap.get(i.baseId ?? i.id)
+
+      // v234 LOCK: at the locked price → fine; any other price (a "Request new
+      // price") → Admin must approve it, whatever the normal-price rules say.
+      if (i.lockedPrice != null) {
+        if (samePrice(ep, i.lockedPrice)) approvedItemIds.add(i.id)
+        else violations.push({ ...violation(i, ep, i.lockedPrice), request: true })
+        continue
+      }
+
       const shopApproved = !!product && isShopApproved(approvalIndex, product, ep)
       if (shopApproved) approvedItemIds.add(i.id)
 
@@ -1480,7 +1509,9 @@ export default function OrderPage({ onOpenSettings, onOpenReturns, onOpenPerform
               <div className="text-center mb-4">
                 <div className="text-3xl mb-2">⚠️</div>
                 <p className="font-bold text-slate-800 text-base">
-                  {violationsWithPct.length === 1
+                  {violationsWithPct.every((v) => v.request)
+                    ? (violationsWithPct.length === 1 ? 'Price change request' : `${violationsWithPct.length} price change requests`)
+                    : violationsWithPct.length === 1
                     ? '1 Product — Price Increased'
                     : `${violationsWithPct.length} Products — Price Increased`}
                 </p>
@@ -1498,16 +1529,23 @@ export default function OrderPage({ onOpenSettings, onOpenReturns, onOpenPerform
                     <div className="grid grid-cols-3 gap-1 text-center text-[10px]">
                       <div className="rounded-lg bg-white border border-slate-200 p-1.5">
                         <div className="font-bold text-purple-700">₹{v.selectedPrice}</div>
-                        <div className="text-slate-400">Last Price</div>
+                        <div className="text-slate-400">{v.request ? 'Requested' : 'Last Price'}</div>
                       </div>
                       <div className="rounded-lg bg-white border border-slate-200 p-1.5">
                         <div className="font-bold text-slate-700">₹{v.currentPrice}</div>
-                        <div className="text-slate-400">Current</div>
+                        <div className="text-slate-400">{v.request ? 'Locked price' : 'Current'}</div>
                       </div>
+                      {v.request ? (
+                        <div className="rounded-lg bg-amber-100 border border-amber-200 p-1.5">
+                          <div className="font-bold text-amber-800">{v.selectedPrice > v.currentPrice ? '+' : '−'}₹{Math.abs(Math.round((v.selectedPrice - v.currentPrice) * 100) / 100)}</div>
+                          <div className="text-slate-400">Change</div>
+                        </div>
+                      ) : (
                       <div className="rounded-lg bg-red-50 border border-red-200 p-1.5">
                         <div className="font-bold text-red-700">+{v.actualPct.toFixed(1)}%</div>
                         <div className="text-slate-400">Increase</div>
                       </div>
+                      )}
                     </div>
                   </div>
                 ))}

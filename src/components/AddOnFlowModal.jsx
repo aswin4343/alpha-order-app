@@ -2,7 +2,7 @@ import { useState, useMemo, useCallback, useEffect } from 'react'
 import { useApp } from '../context/AppContext.jsx'
 import { useAuth } from '../context/AuthContext.jsx'
 import { saveCloudOrder, currentUserId, notifyBillingOfAddon, loadCustomerLastPrices, loadShopPriceApprovals, loadCustomerLedgerCategory } from '../utils/cloudSync.js'
-import { currentLastPriceEntry, approvedPricesFor, isShopApproved } from '../utils/priceApproval.js'
+import { currentLastPriceEntry, approvedPricesFor, isShopApproved, repSetPrice, defaultShopPrice, approvedForDefault, lockedPriceFor, lockedLinePrice, samePrice } from '../utils/priceApproval.js'
 import { buildAddOnMessage } from '../utils/whatsapp.js'
 import { useSearch } from '../hooks/useSearch.js'
 import { useDebounce } from '../hooks/useDebounce.js'
@@ -121,7 +121,16 @@ export default function AddOnFlowModal({ order, userId, onClose, onSaved }) {
         // ignored, and finalSellingPrice fell straight through to p.retail.
         // finalRate is now checked first, exactly like OrderPage.jsx's own
         // (correct) chain already does for the main order screen.
+        // v234: locked shop price + "Request new price" flag (see OrderPage).
+        lockedPrice: lockedPriceFor(approvalIndex, p),
+        priceRequest: lockedPriceFor(approvalIndex, p) != null
+          && priceOverrides[id]?.priceType === 'REQUEST'
+          && priceOverrides[id]?.finalRate != null
+          && !samePrice(priceOverrides[id].finalRate, lockedPriceFor(approvalIndex, p)),
         finalSellingPrice: (() => {
+          // v234 LOCK first: the shop's approved price, in every unit.
+          const locked = lockedPriceFor(approvalIndex, p)
+          if (locked != null) return lockedLinePrice(priceOverrides[id], locked)
           // Explicit override wins (chip click or inline approval banner).
           if (priceOverrides[id]?.finalRate != null) return priceOverrides[id].finalRate
           if (priceOverrides[id]?.net != null) return priceOverrides[id].net
@@ -136,9 +145,12 @@ export default function AddOnFlowModal({ order, userId, onClose, onSaved }) {
           // don't appear as Piece last prices. Falls back to plain name key for
           // older rows that pre-date unit storage in loadCustomerLastPrices.
           // A Last Price from an older master price revision is ignored.
-          if (priceOverrides[id] == null) {
-            const lpEntry = currentLastPriceEntry(lastPrices, p, units[id] || 'Piece')
-            if (lpEntry?.price != null) return lpEntry.price
+          // v233: same rule as OrderPage + ProductCard (defaultShopPrice):
+          // unless the rep really set a price, this shop's approved price,
+          // else its Last Price. Harmless leftovers ("Scheme: ON") don't count.
+          if (!repSetPrice(priceOverrides[id], p, units[id] || 'Piece')) {
+            const d = defaultShopPrice(approvedForDefault(approvedPricesFor(approvalIndex, p), units[id] || 'Piece'), currentLastPriceEntry(lastPrices, p, units[id] || 'Piece')?.price)
+            if (d) return d.price
           }
 
           // Category-driven fallback: Wholesale customer → Wholesale Price,
