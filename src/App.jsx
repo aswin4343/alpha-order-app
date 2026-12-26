@@ -29,7 +29,7 @@ export default function App() {
   const { ready } = useApp()
   const [route, setRoute] = useState('order')
   const [unreadTick, setUnreadTick] = useState(0)
-  const [updateReady, setUpdateReady] = useState(false)
+  const [updateReady, setUpdateReady] = useState(() => !!window.__swUpdateReady)
   const [editOrderIntent, setEditOrderIntent] = useState(null)
 
   const handleEditOrder = (order) => {

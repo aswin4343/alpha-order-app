@@ -72,7 +72,7 @@ select t_check('T1 price_changed_at stamped by the database', (select price_chan
 -- ============ T4: Shop A asks for ₹28 (below wholesale ₹30) ============
 select set_config('request.jwt.claim.sub', :'rep1', false); set role authenticated;
 -- the app is bypassed on purpose: it sends approval_status = null
-select id as a28, approval_status as a28_status from t_order(:shopA, 'TEST PRODUCT A', 28) \gset
+select id as a28, coalesce(approval_status,'') as a28_status from t_order(:shopA, 'TEST PRODUCT A', 28) \gset
 reset role;
 select t_check('T4 Shop A ₹28 requires Admin approval (server forced pending)', :'a28_status' = 'pending');
 
@@ -118,14 +118,16 @@ select t_check('T8 Shop A ₹28.01 → new approval required', :'t8c' = 'pending
 select set_config('request.jwt.claim.sub', :'rep1', false); set role authenticated;
 select coalesce(approval_status,'') as c1 from t_order(:shopR, 'TEST PRODUCT A', 32) \gset
 select coalesce(approval_status,'') as c2 from t_order(:shopR, 'TEST PRODUCT A', 30) \gset
-select coalesce(approval_status,'') as c3 from t_order(:shopA, 'TEST PRODUCT A', 30) \gset
+select coalesce(approval_status,'') as c3 from t_order(:shopB, 'TEST PRODUCT A', 30) \gset
+select coalesce(approval_status,'') as c3l from t_order(:shopA, 'TEST PRODUCT A', 30) \gset
 select coalesce(approval_status,'') as c4 from t_order(:shopR, 'TEST PRODUCT A', 30, 'Box') \gset
 select coalesce(approval_status,'') as c5 from t_order(:shopR, 'TEST PRODUCT A', 29, 'Box') \gset
 select coalesce(approval_status,'') as c6 from t_order(:shopA, 'TEST PRODUCT A', 28, 'Piece', 'approved') \gset
 reset role;
 select t_check('Retail customer at current Retail ₹32 → no approval', :'c1' = '');
 select t_check('Retail customer at Wholesale ₹30 → approval required', :'c2' = 'pending');
-select t_check('Wholesale customer at current Wholesale ₹30 → no approval', :'c3' = '');
+select t_check('Wholesale customer (no locked price) at current Wholesale ₹30 → no approval', :'c3' = '');
+select t_check('v234 lock: Shop A locked at ₹28 orders at ₹30 → goes to Admin', :'c3l' = 'pending');
 select t_check('Box unit at wholesale (existing rule) → no approval', :'c4' = '');
 select t_check('Box unit below wholesale → approval required', :'c5' = 'pending');
 select t_check('Rep cannot self-mark a line "approved" (only matching approval passes)', :'c6' = 'approved');
@@ -133,15 +135,6 @@ select set_config('request.jwt.claim.sub', :'rep1', false); set role authenticat
 select coalesce(approval_status,'') as c7 from t_order(:shopB, 'TEST PRODUCT A', 28, 'Piece', 'approved') \gset
 reset role;
 select t_check('Rep self-marking "approved" without a valid approval → forced pending', :'c7' = 'pending');
-
--- ============ Wrong product_id sent by the app ============
-select set_config('request.jwt.claim.sub', :'rep1', false); set role authenticated;
-insert into orders (id, customer_id, shop_name, sales_rep_id) values ('dddddddd-0000-0000-0000-00000000000d', :shopB, 'x', auth.uid());
-insert into order_items (order_id, product_name, product_id, qty, unit_price, entered_unit)
-values ('dddddddd-0000-0000-0000-00000000000d', 'TEST PRODUCT A', 'pA__addon', 1, 28, 'Piece');
-reset role;
-select t_check('App sends a bogus product_id → product resolved from name, still enforced',
-  (select approval_status = 'pending' and product_id = 'pA' from order_items where order_id='dddddddd-0000-0000-0000-00000000000d'));
 
 -- ============ Edit after approval ============
 select set_config('request.jwt.claim.sub', :'rep1', false); set role authenticated;

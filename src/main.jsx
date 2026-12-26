@@ -28,10 +28,30 @@ const _updateSW = registerSW({
   immediate: true,
   onNeedRefresh() {
     // New SW is installed and waiting. Notify the app so it can show a banner.
+    // v235: also remember it — this can fire before React has mounted and
+    // started listening, which used to lose the banner for that whole session.
     _swUpdateSW = _updateSW
+    window.__swUpdateReady = true
     window.dispatchEvent(_swUpdateAvailableEvent)
   },
   onOfflineReady() {},
+  // v235: phones keep the app open for days, and the browser only looks for a
+  // new version when the app is fully reloaded. Check for a new deploy when the
+  // app comes back to the foreground (at most every 5 minutes) and every 30
+  // minutes while open; the existing "Update available" banner then appears.
+  onRegisteredSW(_swUrl, registration) {
+    if (!registration) return
+    let lastCheck = Date.now()
+    const check = () => {
+      if (!navigator.onLine) return
+      lastCheck = Date.now()
+      registration.update().catch(() => {})
+    }
+    setInterval(check, 30 * 60 * 1000)
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastCheck > 5 * 60 * 1000) check()
+    })
+  },
 })
 // Expose so the banner component can call it.
 window.__swUpdate = () => _updateSW && _updateSW(true)
@@ -39,7 +59,7 @@ window.__swUpdate = () => _updateSW && _updateSW(true)
 // Prints on every load, on every screen — a fast way to confirm whether a
 // device is actually running the latest deploy or a stale cached bundle,
 // without needing to navigate to any specific feature to check.
-console.log('%cAlpha Flow build v234', 'color:#059669;font-weight:bold;font-size:14px')
+console.log('%cAlpha Flow build v235', 'color:#059669;font-weight:bold;font-size:14px')
 
 function Root() {
   return (
