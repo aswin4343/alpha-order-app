@@ -838,10 +838,44 @@ export default function OrderPage({ onOpenSettings, onOpenReturns, onOpenPerform
       .then((map) => { if (!cancelled) setLastPrices(map || {}) })
       .catch((e) => { console.error('last prices load failed', e); if (!cancelled) setLastPrices({}) })
     // Shop-specific approvals for this customer (shop_price_approvals).
-    loadShopPriceApprovals(customer?.id ?? null)
+    loadShopPriceApprovals(customer?.id ?? null, customer?.name ?? null, customer?.route ?? null)
       .then((idx) => { if (!cancelled) setApprovalIndex(idx) })
       .catch(() => { if (!cancelled) setApprovalIndex(new Map()) })
     return () => { cancelled = true }
+  }, [customer?.name, customer?.id, customer?.route])
+
+  // v236: approvals and Last Prices used to be loaded only when the shop was
+  // picked. A shop left open on screen (or a phone left in the pocket) never
+  // saw an approval Admin gave later, so the rep was asked for approval again.
+  // Re-load them quietly when the app comes back to the screen (at most every
+  // 30 s) and every 2 minutes while a shop is open. Existing values stay on
+  // screen until the new ones arrive; a failed reload keeps what was there.
+  useEffect(() => {
+    if (!customer?.name) return
+    let cancelled = false
+    let last = Date.now()
+    const refresh = () => {
+      if (cancelled || (typeof navigator !== 'undefined' && navigator.onLine === false)) return
+      last = Date.now()
+      loadShopPriceApprovals(customer?.id ?? null, customer?.name ?? null, customer?.route ?? null)
+        .then((idx) => { if (!cancelled && idx && idx.size > 0) setApprovalIndex(idx) })
+        .catch(() => {})
+      loadCustomerLastPrices(customer.name, customer?.id ?? null)
+        .then((map) => { if (!cancelled && map && Object.keys(map).length > 0) setLastPrices(map) })
+        .catch(() => {})
+    }
+    const onShow = () => {
+      if (document.visibilityState === 'visible' && Date.now() - last > 30 * 1000) refresh()
+    }
+    const timer = setInterval(refresh, 2 * 60 * 1000)
+    document.addEventListener('visibilitychange', onShow)
+    window.addEventListener('focus', onShow)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', onShow)
+      window.removeEventListener('focus', onShow)
+    }
   }, [customer?.name, customer?.id, customer?.route])
 
   const handleCopyVisit = async () => {

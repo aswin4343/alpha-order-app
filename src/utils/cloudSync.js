@@ -861,10 +861,41 @@ export async function loadCustomerLastPrices(shopName, customerId = null) {
  * (keyed by shop NAME, version usually missing).
  * Non-fatal: returns an empty index on error (everything then needs approval).
  */
-export async function loadShopPriceApprovals(customerId) {
+// v236: shops from the original customer list carry a device id (not the
+// database id), so their saved approvals were never found and the card showed
+// "Admin Approval Required" for prices Admin had already approved. Resolve the
+// database id the same way an order does when it is saved (ensureCloudCustomer):
+// shop name + route first, then shop name alone if only one shop has that name.
+const _shopIdCache = new Map()
+async function resolveCloudCustomerId(shopName, route) {
+  const name = String(shopName || '').trim()
+  if (!name) return null
+  const key = name.toUpperCase() + '||' + String(route || '').trim().toUpperCase()
+  if (_shopIdCache.has(key)) return _shopIdCache.get(key)
+  let found = null
+  try {
+    const { data: exact } = await supabase
+      .from('customers').select('id')
+      .eq('shop_name', shopName).eq('route', route || '')
+      .limit(1).maybeSingle()
+    if (exact?.id) found = String(exact.id)
+    if (!found) {
+      const { data: byName } = await supabase
+        .from('customers').select('id').eq('shop_name', shopName).limit(2)
+      if (byName?.length === 1) found = String(byName[0].id)
+    }
+  } catch (_) { return null }   // network error: try again next time
+  if (found) _shopIdCache.set(key, found)
+  return found
+}
+
+export async function loadShopPriceApprovals(customerId, shopName = null, route = null) {
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
   const raw = customerId == null ? '' : String(customerId)
-  const id = raw.startsWith('cloud_') ? raw.slice(6) : raw
+  let id = raw.startsWith('cloud_') ? raw.slice(6) : raw
+  if (!UUID_RE.test(id) && shopName) {
+    id = (await resolveCloudCustomerId(shopName, route)) || ''
+  }
   if (!UUID_RE.test(id)) return buildShopApprovalIndex([])
   try {
     const { data, error } = await supabase
