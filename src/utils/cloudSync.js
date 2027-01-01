@@ -3772,6 +3772,95 @@ export async function qcMarkPartial(delivery, packedBy, checklist) {
   }
 }
 
+// ===========================================================================
+// v240 — QC PICKERS (managed list) + PICKER PERFORMANCE data
+// ===========================================================================
+function isMissingPickersTable(error) {
+  return !!error && (error.code === '42P01' || error.code === 'PGRST205' || /qc_pickers/.test(error.message || ''))
+}
+
+/**
+ * Pickers for the "Packed By" list. Falls back to the old fixed list if
+ * sql/81 has not been run. Returns [{ id, name, active }] sorted by name.
+ */
+export async function loadQcPickers({ includeInactive = false } = {}) {
+  let q = supabase.from('qc_pickers').select('id, name, active').order('name', { ascending: true })
+  if (!includeInactive) q = q.eq('active', true)
+  const { data, error } = await q
+  if (isMissingPickersTable(error)) return PACKING_STAFF.map((name) => ({ id: null, name, active: true, fixed: true }))
+  if (error) throw error
+  return data || []
+}
+
+/** Add a picker (or bring back a removed one with the same name). */
+export async function addQcPicker(name) {
+  const n = String(name || '').trim().replace(/\s+/g, ' ')
+  if (!n) throw new Error('EMPTY_NAME')
+  const { data: existing, error: findErr } = await supabase.from('qc_pickers').select('id, name, active').ilike('name', n)
+  if (isMissingPickersTable(findErr)) throw new Error('PICKERS_NOT_INSTALLED')
+  if (findErr) throw findErr
+  const same = (existing || []).find((r) => r.name.trim().toUpperCase() === n.toUpperCase())
+  if (same) {
+    if (same.active) throw new Error('ALREADY_EXISTS')
+    const { error } = await supabase.from('qc_pickers').update({ active: true, updated_at: new Date().toISOString() }).eq('id', same.id)
+    if (error) throw error
+    return
+  }
+  const { error } = await supabase.from('qc_pickers').insert({ name: n })
+  if (isMissingPickersTable(error)) throw new Error('PICKERS_NOT_INSTALLED')
+  if (error) throw error
+}
+
+/** Remove (hide) or restore a picker. History is kept. */
+export async function setQcPickerActive(id, active) {
+  const { error } = await supabase.from('qc_pickers').update({ active: !!active, updated_at: new Date().toISOString() }).eq('id', id)
+  if (isMissingPickersTable(error)) throw new Error('PICKERS_NOT_INSTALLED')
+  if (error) throw error
+}
+
+// Read every row of a query, 1000 at a time (Supabase caps a single read).
+async function fetchAllPages(build, pageSize = 1000) {
+  const all = []
+  for (let from = 0; ; from += pageSize) {
+    // eslint-disable-next-line no-await-in-loop
+    const { data, error } = await build().range(from, from + pageSize - 1)
+    if (error) throw error
+    all.push(...(data || []))
+    if (!data || data.length < pageSize) break
+  }
+  return all
+}
+
+/**
+ * Raw data for the Picker Performance report: bills created between two
+ * India-time dates (YYYY-MM-DD, inclusive) that have a picker, and their
+ * QC products. Returns { deliveries, items }.
+ */
+export async function loadPickerPerformanceData(fromDate, toDate) {
+  const start = `${fromDate}T00:00:00+05:30`
+  const end = `${toDate}T23:59:59.999+05:30`
+  const deliveries = await fetchAllPages(() => supabase
+    .from('deliveries')
+    .select('id, packed_by, shop_name, route, created_at, qc_status')
+    .gte('created_at', start)
+    .lte('created_at', end)
+    .neq('status', 'cancelled')
+    .order('created_at', { ascending: true }))
+  const ids = deliveries.map((d) => d.id)
+  const items = []
+  for (let k = 0; k < ids.length; k += 150) {
+    const chunk = ids.slice(k, k + 150)
+    // eslint-disable-next-line no-await-in-loop
+    const rows = await fetchAllPages(() => supabase
+      .from('delivery_items')
+      .select('delivery_id, product_name, ordered_qty, unit, qc_state, qc_error_type, qc_remarks, qc_checked_at, qc_packed_by')
+      .in('delivery_id', chunk)
+      .order('id', { ascending: true }))
+    items.push(...rows)
+  }
+  return { deliveries, items }
+}
+
 /** Mark the delivery(ies) as in-progress (called when QC first touches an item). */
 export async function markQcInProgress(delivery) {
   const ids = delivery.deliveryIds || [delivery.id]

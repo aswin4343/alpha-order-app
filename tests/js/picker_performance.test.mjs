@@ -1,0 +1,32 @@
+import { buildPickerPerformance, pickerStatus, pickerPerformanceSheets } from '/home/claude/v237/v3app/src/utils/pickerPerformance.js'
+let pass=0,fail=0; const t=(n,c)=>{c?pass++:fail++;console.log((c?'PASS ':'FAIL ')+n)}
+const del=[{id:1,packed_by:'Sathi',shop_name:'A'},{id:2,packed_by:'Sathi',shop_name:'B'},{id:3,packed_by:'Rashmi',shop_name:'C'},{id:4,packed_by:null,shop_name:'D'},{id:5,packed_by:' sathi ',shop_name:'E'}]
+const it=[]
+for(let i=0;i<20;i++) it.push({delivery_id:1,product_name:'P'+i,qc_state:'verified'})
+it.push({delivery_id:2,product_name:'X',qc_state:'error',qc_error_type:'Wrong Quantity',qc_remarks:'2 short',qc_checked_at:'2027-01-01T05:00:00Z'})
+it.push({delivery_id:2,product_name:'Y',qc_state:'error',qc_error_type:'Wrong Quantity',qc_checked_at:'2027-01-02T05:00:00Z'})
+it.push({delivery_id:5,product_name:'Z',qc_state:'error',qc_error_type:'Wrong Product',qc_checked_at:'2026-12-30T05:00:00Z'})
+it.push({delivery_id:3,product_name:'Q',qc_state:'verified'})
+it.push({delivery_id:4,product_name:'R',qc_state:'error',qc_error_type:'Damaged Product',qc_packed_by:'Bindu'})   // bill without picker → item picker
+it.push({delivery_id:1,product_name:'pending',qc_state:'pending'})
+const r=buildPickerPerformance(del,it,['Aswin','Sathi','Rashmi','Bindu'])
+const S=r.rows.find(x=>x.name==='Sathi'), R=r.rows.find(x=>x.name==='Rashmi'), A=r.rows.find(x=>x.name==='Aswin'), B=r.rows.find(x=>x.name==='Bindu')
+t('names match case/space-insensitively (3 bills for Sathi)', S.bills===3)
+t('checked counts verified+error only', S.checked===23)
+t('mistakes counted', S.mistakes===3 && R.mistakes===0)
+t('top type', S.topType==='Wrong Quantity' && S.topTypeCount===2)
+t('last mistake is newest', S.lastMistakeAt==='2027-01-02T05:00:00Z')
+t('3 mistakes at 13% → Needs training', S.status==='training')
+t('no mistakes → Good', R.status==='good')
+t('picker with no bills still listed', A && A.bills===0 && A.status==='good')
+t('item picker used when bill has none', B.mistakes===1)
+t('worst first', r.rows[0].name==='Sathi')
+t('mistake list newest first', S.mistakeList[0].product==='Y')
+t('totals', r.totals.mistakes===4)
+t('watch rule: 1 mistake in 40', pickerStatus(40,1,1)==='watch')
+t('good rule: 1 mistake in 100', pickerStatus(100,1,1)==='good')
+t('repeat same type 3x → training even at low rate', pickerStatus(200,3,3)==='training')
+t('2 mistakes at 10% → watch (below 3)', pickerStatus(20,2,1)==='watch')
+const sh=pickerPerformanceSheets(r,'01/01/2027 to 31/01/2027')
+t('excel sheets', sh.length===2 && sh[0].rows.length===4 && sh[1].rows.length===4 && sh[0].rows[0]['Mistake rate %']===13)
+console.log(pass+' passed, '+fail+' failed')

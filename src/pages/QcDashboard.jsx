@@ -3,8 +3,11 @@ import { useAuth } from '../context/AuthContext.jsx'
 import {
   loadQcDeliveries, loadQcCounts, loadQcItemsWithState, saveQcItemState,
   markQcInProgress, qcVerifyGroup, PACKING_STAFF, QC_ERROR_TYPES, updateMyName,
-  loadQcDeliveryById, setQcItemDefer, loadDeferredPickList, qcMarkPartial
+  loadQcDeliveryById, setQcItemDefer, loadDeferredPickList, qcMarkPartial,
+  loadQcPickers, addQcPicker, setQcPickerActive, loadPickerPerformanceData
 } from '../utils/cloudSync.js'
+import { buildPickerPerformance, pickerPerformanceSheets, fmtDateTimeShort } from '../utils/pickerPerformance.js'
+import { exportMultiSheet } from '../utils/excel.js'
 import { buildFrozenPickListPdf, filterByRoutes, frozenPickListFileName, frozenTotals } from '../utils/frozenPickListPdf.js'
 import { enablePush, pushStatus, pushSupported, verifyPushSubscription } from '../utils/push.js'
 import appIcon from '../assets/app_icon.png'
@@ -38,6 +41,7 @@ export default function QcDashboard() {
   const [frozenRows, setFrozenRows] = useState([])
   const [laterRows, setLaterRows] = useState([])
   const [pickList, setPickList] = useState(null)   // 'frozen' | 'later' | null
+  const [showPickers, setShowPickers] = useState(false)   // v240
   const [open, setOpenRaw] = useState(() => {
     // Restore the order the QC user was working on (survives tab switch/reload).
     try { return JSON.parse(sessionStorage.getItem('qc_open_delivery') || 'null') } catch { return null }
@@ -149,6 +153,8 @@ export default function QcDashboard() {
     // eslint-disable-next-line
   }, [tab, qcDate])
 
+  if (showPickers) return <PickersScreen onBack={() => setShowPickers(false)} />
+
   if (open) {
     return <QcDetail delivery={open} qcUser={profile}
       onBack={() => { setOpen(null); refresh(true) }}
@@ -202,6 +208,9 @@ export default function QcDashboard() {
               <span className="flex-1 text-left">Pick Later List</span>
               <span className="text-[11px] font-bold rounded-full px-2 py-0.5 bg-violet-100 text-violet-700">{laterRows.length}</span>
             </button>
+            <button onClick={() => setShowPickers(true)} className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50">
+              <Icon name="users" className="h-5 w-5" /> Pickers &amp; performance
+            </button>
             <button onClick={() => refresh(true)} className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50">
               <Icon name="refresh" className="h-5 w-5" /> Refresh
             </button>
@@ -247,6 +256,9 @@ export default function QcDashboard() {
                 <span className="block text-sm font-semibold text-slate-800 leading-tight truncate" style={{ maxWidth: 160 }}>{firstName || 'Set your name'}</span>
                 <span className="block text-[11px] text-slate-400">QC Team ✎</span>
               </span>
+            </button>
+            <button onClick={() => setShowPickers(true)} className="lg:hidden h-11 w-11 rounded-full bg-white flex items-center justify-center text-indigo-600 shadow-sm" title="Pickers">
+              <Icon name="users" className="h-5 w-5" />
             </button>
             <button onClick={signOut} className="lg:hidden h-11 w-11 rounded-full bg-white flex items-center justify-center text-red-500 shadow-sm" title="Sign Out">
               <Icon name="logout" className="h-5 w-5" />
@@ -435,6 +447,7 @@ function Icon({ name, className = 'h-5 w-5' }) {
     logout: <><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><path d="m16 17 5-5-5-5" /><path d="M21 12H9" /></>,
     box: <><path d="M21 8 12 3 3 8v8l9 5 9-5z" /><path d="m3 8 9 5 9-5" /><path d="M12 13v8" /></>,
     chevron: <path d="m15 18-6-6 6-6" />,
+    users: <><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0" /><path d="M16 4.5a3.5 3.5 0 0 1 0 7" /><path d="M18 14a6.5 6.5 0 0 1 3.5 6" /></>,
   }
   return <svg viewBox="0 0 24 24" className={className} {...p}>{paths[name] || null}</svg>
 }
@@ -555,6 +568,11 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
   // v239: a partially verified bill remembers its checklist.
   const [checks, setChecks] = useState(() => (delivery.qc_partial_checklist && typeof delivery.qc_partial_checklist === 'object') ? delivery.qc_partial_checklist : {})
   const [partialAt, setPartialAt] = useState(delivery.qc_partial_at || null)
+  // v240: Packed By list comes from QC's picker list (falls back to the old fixed list).
+  const [pickers, setPickers] = useState(() => PACKING_STAFF.map((name) => ({ name })))
+  useEffect(() => { loadQcPickers().then((l) => { if (l && l.length) setPickers(l) }).catch(() => {}) }, [])
+  const pickerNames = pickers.map((p) => p.name)
+  if (packedBy && !pickerNames.includes(packedBy)) pickerNames.push(packedBy)   // a removed picker on an older bill
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(false)
   const [errorModal, setErrorModal] = useState(null) // item being error-reported
@@ -655,7 +673,23 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
           <QcBadge status={statusNow} />
         </div>
 
-        {/* Phones: progress → products → packed by / checklist.
+        {/* v240: Picker first — who picked & packed this bill. */}
+        <div className={`rounded-3xl bg-white p-4 mb-4 flex flex-col sm:flex-row sm:items-center gap-3 ${!packedBy && !isVerified ? 'ring-2 ring-amber-300' : ''}`}>
+          <div className="flex items-center gap-3 sm:w-56 shrink-0">
+            <span className="h-11 w-11 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center"><Icon name="users" className="h-5 w-5" /></span>
+            <div>
+              <p className="text-sm font-bold text-slate-900">Picked &amp; packed by *</p>
+              <p className="text-[11px] text-slate-400">Used for picker performance</p>
+            </div>
+          </div>
+          <select value={packedBy} onChange={(e) => setPackedBy(e.target.value)} disabled={isVerified}
+            className="w-full flex-1 rounded-2xl bg-slate-50 border border-slate-200 px-3 py-3 text-sm font-semibold outline-none focus:border-indigo-400">
+            <option value="">Select picker…</option>
+            {pickerNames.map((n) => <option key={n} value={n}>{n}</option>)}
+          </select>
+        </div>
+
+        {/* Phones: progress → products → checklist.
             Desktop: progress + checklist on the left, products on the right. */}
         <div className="grid gap-4 lg:grid-cols-3 lg:gap-6">
           <div className="lg:col-span-1">
@@ -755,15 +789,6 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
           </section>
 
           <div className="lg:col-span-1 space-y-4">
-            <div className="rounded-3xl bg-white p-4">
-              <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">Packed By *</label>
-              <select value={packedBy} onChange={(e) => setPackedBy(e.target.value)} disabled={isVerified}
-                className="w-full rounded-2xl bg-slate-50 border border-slate-200 px-3 py-3 text-sm outline-none focus:border-indigo-400">
-                <option value="">Select packing staff…</option>
-                {PACKING_STAFF.map((s) => <option key={s} value={s}>{s}</option>)}
-              </select>
-            </div>
-
             {!isVerified && (
               <div className="rounded-3xl bg-white p-4">
                 <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">QC Checklist</p>
@@ -1020,5 +1045,269 @@ function FrozenPickModal({ kind = 'frozen', rows: initialRows, printedBy, onClos
         )}
       </div>
     </div>
+  )
+}
+
+// ── v240: Pickers — performance report + manage list (QC only) ──────────────
+function isoDay(d) {
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+function rangeFor(preset) {
+  const now = new Date()
+  if (preset === 'last_month') {
+    const a = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+    const b = new Date(now.getFullYear(), now.getMonth(), 0)
+    return [isoDay(a), isoDay(b)]
+  }
+  if (preset === 'last_7') {
+    const a = new Date(now); a.setDate(a.getDate() - 6)
+    return [isoDay(a), isoDay(now)]
+  }
+  return [isoDay(new Date(now.getFullYear(), now.getMonth(), 1)), isoDay(now)]   // this month
+}
+const STATUS_STYLE = {
+  training: { chip: 'bg-red-50 text-red-700 border-red-200', bar: 'bg-red-500', label: 'Needs training' },
+  watch: { chip: 'bg-amber-50 text-amber-800 border-amber-200', bar: 'bg-amber-500', label: 'Watch' },
+  good: { chip: 'bg-green-50 text-green-700 border-green-200', bar: 'bg-green-500', label: 'Good' }
+}
+
+function PickersScreen({ onBack }) {
+  const [view, setView] = useState('performance')
+  return (
+    <div className="min-h-screen pb-10" style={{ background: QC_BG }}>
+      <div className="mx-auto max-w-5xl px-4 pt-4 lg:px-6 lg:pt-6">
+        <div className="flex items-center gap-3 mb-5">
+          <button onClick={onBack} aria-label="Back" className="h-11 w-11 rounded-full bg-white flex items-center justify-center text-slate-600 shadow-sm hover:bg-slate-50">
+            <Icon name="chevron" className="h-5 w-5" />
+          </button>
+          <div className="min-w-0 flex-1">
+            <h1 className="text-lg lg:text-2xl font-bold text-slate-900">Pickers</h1>
+            <p className="text-[12px] text-slate-400">Who packed what, their mistakes, and who needs training</p>
+          </div>
+        </div>
+        <div className="inline-flex rounded-2xl bg-white p-1 mb-5">
+          {[['performance', 'Performance'], ['manage', 'Manage pickers']].map(([v, l]) => (
+            <button key={v} onClick={() => setView(v)}
+              className={`rounded-xl px-4 py-2 text-sm font-bold ${view === v ? 'bg-indigo-600 text-white' : 'text-slate-600'}`}>{l}</button>
+          ))}
+        </div>
+        {view === 'performance' ? <PickerPerformance /> : <ManagePickers />}
+      </div>
+    </div>
+  )
+}
+
+function PickerPerformance() {
+  const [preset, setPreset] = useState('this_month')
+  const [[from, to], setRange] = useState(() => rangeFor('this_month'))
+  const [report, setReport] = useState(null)
+  const [error, setError] = useState(false)
+  const [open, setOpenName] = useState(null)
+
+  useEffect(() => {
+    let live = true
+    setReport(null); setError(false)
+    ;(async () => {
+      try {
+        const [{ deliveries, items }, pickers] = await Promise.all([loadPickerPerformanceData(from, to), loadQcPickers()])
+        if (live) setReport(buildPickerPerformance(deliveries, items, pickers.map((p) => p.name)))
+      } catch (e) { console.error(e); if (live) setError(true) }
+    })()
+    return () => { live = false }
+  }, [from, to])
+
+  const choose = (p) => { setPreset(p); setRange(rangeFor(p)) }
+  const rangeLabel = `${from.split('-').reverse().join('/')} to ${to.split('-').reverse().join('/')}`
+  const download = async () => {
+    if (!report) return
+    try { await exportMultiSheet(pickerPerformanceSheets(report, rangeLabel), `Picker Performance ${from} to ${to}.xlsx`) }
+    catch (e) { console.error(e); alert('Could not create the Excel file.') }
+  }
+  const needTraining = report ? report.rows.filter((r) => r.status === 'training').length : 0
+  const overallRate = report && report.totals.checked ? (report.totals.mistakes / report.totals.checked) * 100 : 0
+
+  return (
+    <>
+      <section className="rounded-3xl bg-white p-4 mb-4">
+        <div className="flex flex-wrap items-center gap-2">
+          {[['this_month', 'This month'], ['last_month', 'Last month'], ['last_7', 'Last 7 days']].map(([v, l]) => (
+            <button key={v} onClick={() => choose(v)}
+              className={`rounded-2xl px-3 py-2 text-xs font-bold border ${preset === v ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-600 border-slate-200'}`}>{l}</button>
+          ))}
+          <div className="flex items-center gap-2 w-full sm:w-auto sm:ml-auto">
+            <input type="date" value={from} max={to} onChange={(e) => { setPreset('custom'); setRange([e.target.value || from, to]) }}
+              className="flex-1 min-w-0 rounded-2xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm" />
+            <span className="text-xs text-slate-400">to</span>
+            <input type="date" value={to} min={from} onChange={(e) => { setPreset('custom'); setRange([from, e.target.value || to]) }}
+              className="flex-1 min-w-0 rounded-2xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm" />
+          </div>
+        </div>
+      </section>
+
+      {error && <p className="text-center text-sm text-red-500 py-6">Could not load the report.</p>}
+      {!report && !error && (<div className="py-10 flex justify-center"><div className="h-7 w-7 rounded-full border-4 border-indigo-100 border-t-indigo-600 animate-spin" /></div>)}
+
+      {report && (
+        <>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
+            <div className="rounded-3xl p-4 text-white shadow-lg" style={{ background: 'linear-gradient(135deg, #4F5BF0 0%, #3B44D6 100%)' }}>
+              <p className="text-[12px] text-indigo-100">Needs training</p>
+              <p className="text-3xl font-bold">{needTraining}</p>
+              <p className="text-[11px] text-indigo-200">of {report.rows.length} pickers</p>
+            </div>
+            <div className="rounded-3xl bg-white p-4"><p className="text-[12px] text-slate-500">Bills packed</p><p className="text-3xl font-bold text-slate-900">{report.totals.bills.toLocaleString('en-IN')}</p></div>
+            <div className="rounded-3xl bg-white p-4"><p className="text-[12px] text-slate-500">Products checked</p><p className="text-3xl font-bold text-slate-900">{report.totals.checked.toLocaleString('en-IN')}</p></div>
+            <div className="rounded-3xl bg-white p-4"><p className="text-[12px] text-slate-500">Mistakes</p><p className="text-3xl font-bold text-red-600">{report.totals.mistakes}</p><p className="text-[11px] text-slate-400">{overallRate.toFixed(1)}% of checked</p></div>
+          </div>
+
+          <section className="rounded-3xl bg-white p-4 lg:p-5 mb-4">
+            <div className="flex flex-wrap items-center gap-3 mb-3">
+              <div className="min-w-0 flex-1">
+                <h2 className="text-lg font-bold text-slate-900">Picker performance</h2>
+                <p className="text-[12px] text-slate-400">{rangeLabel} · worst first · tap a picker to see each mistake</p>
+              </div>
+              <button onClick={download} className="w-full sm:w-auto rounded-2xl bg-green-600 text-white px-4 py-2 text-sm font-bold hover:bg-green-700">⬇ Download Excel</button>
+            </div>
+            {report.rows.length === 0 && <p className="text-center text-sm text-slate-400 py-8">No packed bills in this period.</p>}
+            <div className="space-y-3">
+              {report.rows.map((r) => {
+                const st = STATUS_STYLE[r.status]
+                const isOpen = open === r.name
+                return (
+                  <div key={r.name} className="rounded-2xl border border-slate-100 bg-slate-50">
+                    <button onClick={() => setOpenName(isOpen ? null : r.name)} className="w-full text-left p-4">
+                      <div className="flex items-start gap-3">
+                        <span className="h-11 w-11 rounded-2xl bg-white text-indigo-600 font-bold flex items-center justify-center shrink-0 shadow-sm">{r.name.charAt(0).toUpperCase()}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-bold text-slate-900">{r.name}</span>
+                            <span className={`text-[11px] font-bold rounded-full border px-2.5 py-0.5 ${st.chip}`}>{st.label}</span>
+                          </div>
+                          <p className="text-[12px] text-slate-500 mt-0.5">
+                            {r.bills} bill{r.bills === 1 ? '' : 's'} · {r.checked} checked · <b className={r.mistakes ? 'text-red-600' : 'text-slate-700'}>{r.mistakes} mistake{r.mistakes === 1 ? '' : 's'}</b> ({(r.rate * 100).toFixed(1)}%)
+                          </p>
+                          <div className="h-1.5 rounded-full bg-slate-200 overflow-hidden mt-2">
+                            <div className={`h-full ${st.bar}`} style={{ width: `${Math.min(100, r.rate * 100 * 10)}%` }} />
+                          </div>
+                          {r.topType && (
+                            <p className="text-[12px] text-slate-600 mt-2">
+                              Most common: <b>{r.topType}</b> ×{r.topTypeCount}
+                              {r.status === 'training' && <span className="text-red-600"> → train on {r.topType.toLowerCase()}</span>}
+                              {r.lastMistakeAt && <span className="text-slate-400"> · last {fmtDateTimeShort(r.lastMistakeAt)}</span>}
+                            </p>
+                          )}
+                        </div>
+                        <span className="text-slate-400 text-sm shrink-0">{isOpen ? '▲' : '▼'}</span>
+                      </div>
+                    </button>
+                    {isOpen && (
+                      <div className="px-4 pb-4">
+                        {r.types.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 mb-3">
+                            {r.types.map((t) => <span key={t.type} className="text-[11px] font-semibold rounded-full bg-white border border-slate-200 text-slate-600 px-2.5 py-0.5">{t.type} {t.count}</span>)}
+                          </div>
+                        )}
+                        {r.mistakeList.length === 0 && <p className="text-sm text-slate-400">No mistakes in this period. 👍</p>}
+                        <div className="space-y-2">
+                          {r.mistakeList.map((m, i) => (
+                            <div key={i} className="rounded-xl bg-white border border-slate-100 p-3">
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="text-sm font-semibold text-slate-800">{m.product}</span>
+                                <span className="text-[11px] font-bold rounded-full bg-amber-50 text-amber-800 px-2 py-0.5 shrink-0">{m.type}</span>
+                              </div>
+                              <p className="text-[12px] text-slate-500 mt-0.5">{m.shop}{m.route ? ` · ${m.route}` : ''}</p>
+                              <p className="text-[11px] text-slate-400 mt-0.5">{fmtDateTimeShort(m.at)}{m.qty != null ? ` · Qty ${m.qty} ${m.unit}` : ''}</p>
+                              {m.remarks && <p className="text-[12px] text-slate-700 mt-1">“{m.remarks}”</p>}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+
+          <section className="rounded-3xl bg-white p-4 text-[12px] text-slate-500 space-y-1">
+            <p className="font-semibold text-slate-700">How the status is worked out</p>
+            <p><b className="text-red-600">Needs training</b>: 3 or more mistakes and 5% or more of checked products, or the same mistake 3 or more times.</p>
+            <p><b className="text-amber-700">Watch</b>: any mistakes at 2% or more of checked products.</p>
+            <p><b className="text-green-700">Good</b>: below that.</p>
+            <p>A bill counts for the picker selected in “Packed By”. A mistake is a product QC marked with “Report Error”.</p>
+          </section>
+        </>
+      )}
+    </>
+  )
+}
+
+function ManagePickers() {
+  const [list, setList] = useState(null)
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const reload = async () => { try { setList(await loadQcPickers({ includeInactive: true })) } catch (e) { console.error(e); setList([]) } }
+  useEffect(() => { reload() }, [])
+  const fixed = (list || []).some((p) => p.fixed)
+  const explain = (e) => {
+    const m = e?.message
+    if (m === 'PICKERS_NOT_INSTALLED') return 'Picker editing is not switched on yet. Ask Admin to run sql/81_qc_pickers.sql in Supabase.'
+    if (m === 'ALREADY_EXISTS') return 'That picker is already in the list.'
+    if (m === 'EMPTY_NAME') return 'Type the picker’s name.'
+    return 'Could not save. Try again.'
+  }
+  const add = async () => {
+    setBusy(true)
+    try { await addQcPicker(name); setName(''); await reload() } catch (e) { alert(explain(e)) }
+    setBusy(false)
+  }
+  const setActive = async (p, active) => {
+    if (!active && !window.confirm(`Remove ${p.name} from the Packed By list? Their past bills and mistakes stay in the reports.`)) return
+    try { await setQcPickerActive(p.id, active); await reload() } catch (e) { alert(explain(e)) }
+  }
+  const active = (list || []).filter((p) => p.active)
+  const removed = (list || []).filter((p) => !p.active)
+
+  return (
+    <section className="rounded-3xl bg-white p-4 lg:p-5 max-w-xl">
+      <h2 className="text-lg font-bold text-slate-900 mb-1">Packed By list</h2>
+      <p className="text-[12px] text-slate-400 mb-4">These names appear in “Packed By” on every bill.</p>
+      {fixed && (
+        <p className="rounded-2xl bg-amber-50 border border-amber-200 text-[12px] text-amber-800 p-3 mb-4">
+          This is the old fixed list. To add or remove pickers, ask Admin to run sql/81_qc_pickers.sql in Supabase.
+        </p>
+      )}
+      <div className="flex gap-2 mb-4">
+        <input value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && add()}
+          placeholder="New picker name" disabled={fixed}
+          className="flex-1 min-w-0 rounded-2xl bg-slate-50 border border-slate-200 px-3 py-3 text-sm outline-none focus:border-indigo-400" />
+        <button onClick={add} disabled={busy || fixed || !name.trim()}
+          className="rounded-2xl bg-indigo-600 text-white px-5 font-bold disabled:bg-slate-300">{busy ? '…' : 'Add'}</button>
+      </div>
+      {!list && (<div className="py-6 flex justify-center"><div className="h-6 w-6 rounded-full border-4 border-indigo-100 border-t-indigo-600 animate-spin" /></div>)}
+      <div className="divide-y divide-slate-100">
+        {active.map((p) => (
+          <div key={p.id || p.name} className="flex items-center gap-3 py-3">
+            <span className="h-9 w-9 rounded-xl bg-indigo-50 text-indigo-700 font-bold flex items-center justify-center">{p.name.charAt(0).toUpperCase()}</span>
+            <span className="flex-1 font-semibold text-slate-800">{p.name}</span>
+            {!p.fixed && <button onClick={() => setActive(p, false)} className="rounded-xl border border-red-200 text-red-600 text-xs font-bold px-3 py-1.5 hover:bg-red-50">Remove</button>}
+          </div>
+        ))}
+      </div>
+      {removed.length > 0 && (
+        <>
+          <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mt-5 mb-1">Removed</p>
+          <div className="divide-y divide-slate-100">
+            {removed.map((p) => (
+              <div key={p.id} className="flex items-center gap-3 py-3">
+                <span className="flex-1 text-slate-400 line-through">{p.name}</span>
+                <button onClick={() => setActive(p, true)} className="rounded-xl border border-slate-200 text-slate-600 text-xs font-bold px-3 py-1.5 hover:bg-slate-50">Restore</button>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </section>
   )
 }
