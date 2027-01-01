@@ -3487,10 +3487,30 @@ export async function listAllRoutes() {
 export const PACKING_STAFF = ['Aswin', 'Rashmi', 'Sathi', 'Bindu', 'Jishnu (Achu)', 'Shivan']
 
 /** QC dashboard counts + list, filtered by qc_status. */
+const QC_DELIVERY_COLS = 'id, order_id, shop_name, route, sales_rep_name, status, qc_status, packed_by, created_at, qc_verified_at'
+const QC_PARTIAL_COLS = ', qc_partial_at, qc_partial_by, qc_partial_checklist'
+// v239: partial-verify columns come from sql/80; without them, read as before.
+let _qcPartialColsMissing = false
+function isMissingPartialCols(error) {
+  return !!error && (error.code === '42703' || /qc_partial/.test(error.message || ''))
+}
+
 export async function loadQcDeliveries(qcStatus = 'qc_pending', dateStr = null) {
+  const first = await _loadQcDeliveries(qcStatus, dateStr, !_qcPartialColsMissing)
+  if (first.error && isMissingPartialCols(first.error)) {
+    _qcPartialColsMissing = true
+    const again = await _loadQcDeliveries(qcStatus, dateStr, false)
+    if (again.error) throw again.error
+    return again.data || []
+  }
+  if (first.error) throw first.error
+  return first.data || []
+}
+
+async function _loadQcDeliveries(qcStatus, dateStr, withPartial) {
   let q = supabase
     .from('deliveries')
-    .select('id, order_id, shop_name, route, sales_rep_name, status, qc_status, packed_by, created_at, qc_verified_at')
+    .select(QC_DELIVERY_COLS + (withPartial ? QC_PARTIAL_COLS : ''))
     .eq('qc_status', qcStatus)
     .neq('status', 'cancelled')
 
@@ -3504,11 +3524,9 @@ export async function loadQcDeliveries(qcStatus = 'qc_pending', dateStr = null) 
     q = q.gte(dateField, start).lte(dateField, end)
   }
 
-  const { data, error } = await q
+  return await q
     .order('created_at', { ascending: false })
     .limit(500)
-  if (error) throw error
-  return data || []
 }
 
 /** QC dashboard summary counts. */
@@ -3584,19 +3602,17 @@ export async function loadQcItemsWithState(delivery) {
   // Read existing delivery_items for this delivery.
   const readItems = async () => {
     const base = 'id, delivery_id, product_name, ordered_qty, unit, qc_state, qc_error_type, qc_remarks, qc_packed_by'
-    // v238: qc_frozen (sql/79). If that migration hasn't run yet, read without
-    // it so QC keeps working exactly as before.
-    let { data, error } = await supabase
-      .from('delivery_items')
-      .select(base + ', qc_frozen')
-      .in('delivery_id', ids)
-      .order('product_name', { ascending: true })
-    if (error && (error.code === '42703' || /qc_frozen/.test(error.message || ''))) {
+    // v238/v239: qc_frozen (sql/79) and qc_pick_later (sql/80). If a migration
+    // hasn't run yet, read without that column so QC keeps working as before.
+    let data = null, error = null
+    for (const extra of [', qc_frozen, qc_pick_later', ', qc_frozen', '']) {
+      // eslint-disable-next-line no-await-in-loop
       ;({ data, error } = await supabase
         .from('delivery_items')
-        .select(base)
+        .select(base + extra)
         .in('delivery_id', ids)
         .order('product_name', { ascending: true }))
+      if (!error || !(error.code === '42703' || /qc_frozen|qc_pick_later/.test(error.message || ''))) break
     }
     if (error) throw error
     return data || []
@@ -3654,34 +3670,53 @@ export async function saveQcItemState(itemId, patch) {
 // not yet verified / reported, on bills QC hasn't finished.
 // ===========================================================================
 
-/** Is the qc_frozen column (sql/79) missing? */
-function isMissingFrozenColumn(error) {
-  return !!error && (error.code === '42703' || error.code === 'PGRST204' || /qc_frozen/.test(error.message || ''))
+/** Is a QC defer column (qc_frozen: sql/79, qc_pick_later: sql/80) missing? */
+function isMissingDeferColumn(error) {
+  return !!error && (error.code === '42703' || error.code === 'PGRST204' || /qc_frozen|qc_pick_later/.test(error.message || ''))
 }
+const DEFER_COLUMN = { frozen: 'qc_frozen', later: 'qc_pick_later' }
 
-/** Mark / unmark one QC product as Frozen. Throws a clear message if sql/79 is missing. */
-export async function setQcItemFrozen(itemId, frozen) {
-  const { error } = await supabase
-    .from('delivery_items')
-    .update({ qc_frozen: !!frozen, qc_checked_at: new Date().toISOString() })
-    .eq('id', itemId)
-  if (isMissingFrozenColumn(error)) throw new Error('FROZEN_NOT_INSTALLED')
+/**
+ * Mark / unmark one QC product as Frozen or Pick later (only one at a time).
+ * Throws Error('DEFER_NOT_INSTALLED') if the needed migration is missing.
+ */
+export async function setQcItemDefer(itemId, kind, on) {
+  const col = DEFER_COLUMN[kind]
+  if (!col) throw new Error('unknown defer kind')
+  const row = { [col]: !!on, qc_checked_at: new Date().toISOString() }
+  if (on) row[kind === 'frozen' ? 'qc_pick_later' : 'qc_frozen'] = false
+  let { error } = await supabase.from('delivery_items').update(row).eq('id', itemId)
+  // Frozen still works when only sql/79 is installed (no qc_pick_later yet).
+  if (error && kind === 'frozen' && isMissingDeferColumn(error) && /qc_pick_later/.test(error.message || '')) {
+    ;({ error } = await supabase.from('delivery_items')
+      .update({ qc_frozen: !!on, qc_checked_at: row.qc_checked_at }).eq('id', itemId))
+  }
+  if (isMissingDeferColumn(error)) throw new Error('DEFER_NOT_INSTALLED')
   if (error) throw error
 }
 
+/** Back-compat (v238). */
+export async function setQcItemFrozen(itemId, frozen) {
+  try { return await setQcItemDefer(itemId, 'frozen', frozen) }
+  catch (e) { if (e?.message === 'DEFER_NOT_INSTALLED') throw new Error('FROZEN_NOT_INSTALLED'); throw e }
+}
+
 /**
- * Pending frozen products across all open QC bills.
+ * Products still to pick later, across open QC bills.
+ * kind: 'frozen' (cold storage) | 'later' (other warehouse).
  * Returns [{ itemId, deliveryId, shop, route, rep, product, qty, unit, billedAt }]
- * ([] if sql/79 has not been run).
+ * ([] if that migration has not been run).
  */
-export async function loadFrozenPickList() {
+export async function loadDeferredPickList(kind = 'frozen') {
+  const col = DEFER_COLUMN[kind]
+  if (!col) return []
   const { data: items, error } = await supabase
     .from('delivery_items')
     .select('id, delivery_id, product_name, ordered_qty, unit, qc_state')
-    .eq('qc_frozen', true)
+    .eq(col, true)
     .or('qc_state.is.null,qc_state.eq.pending')   // only products not yet verified / reported
     .limit(5000)
-  if (isMissingFrozenColumn(error)) return []
+  if (isMissingDeferColumn(error)) return []
   if (error) throw error
   const pending = (items || []).filter((i) => i.qc_state !== 'verified' && i.qc_state !== 'error')
   if (!pending.length) return []
@@ -3713,6 +3748,28 @@ export async function loadFrozenPickList() {
       billedAt: d.created_at || null
     }))
     .sort((a, b) => a.route.localeCompare(b.route) || a.shop.localeCompare(b.shop) || a.product.localeCompare(b.product))
+}
+
+/** Back-compat (v238). */
+export async function loadFrozenPickList() { return loadDeferredPickList('frozen') }
+
+/**
+ * v239: Partially verify — everything checked except Frozen / Pick-later
+ * products. The bill stays In Progress. Throws Error('PARTIAL_NOT_INSTALLED')
+ * if sql/80 has not been run.
+ */
+export async function qcMarkPartial(delivery, packedBy, checklist) {
+  const ids = delivery.deliveryIds || [delivery.id]
+  for (const id of ids) {
+    // eslint-disable-next-line no-await-in-loop
+    const { error } = await supabase.rpc('qc_mark_partial', {
+      p_delivery_id: String(id), p_packed_by: packedBy || null, p_checklist: checklist || null
+    })
+    if (error && (error.code === 'PGRST202' || error.code === '42883' || /qc_mark_partial/.test(error.message || ''))) {
+      throw new Error('PARTIAL_NOT_INSTALLED')
+    }
+    if (error) throw error
+  }
 }
 
 /** Mark the delivery(ies) as in-progress (called when QC first touches an item). */
@@ -3779,11 +3836,13 @@ export async function removePushSubscription(endpoint) {
 /** Load ONE delivery by id (for QC deep-linking from a push notification). */
 export async function loadQcDeliveryById(deliveryId) {
   if (!deliveryId) return null
-  const { data, error } = await supabase
+  const read = (withPartial) => supabase
     .from('deliveries')
-    .select('id, order_id, shop_name, route, sales_rep_name, status, qc_status, packed_by, created_at, qc_verified_at')
+    .select(QC_DELIVERY_COLS + (withPartial ? QC_PARTIAL_COLS : ''))
     .eq('id', deliveryId)
     .maybeSingle()
+  let { data, error } = await read(!_qcPartialColsMissing)
+  if (error && isMissingPartialCols(error)) { _qcPartialColsMissing = true; ({ data, error } = await read(false)) }
   if (error) throw error
   return data || null
 }

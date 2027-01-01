@@ -3,7 +3,7 @@ import { useAuth } from '../context/AuthContext.jsx'
 import {
   loadQcDeliveries, loadQcCounts, loadQcItemsWithState, saveQcItemState,
   markQcInProgress, qcVerifyGroup, PACKING_STAFF, QC_ERROR_TYPES, updateMyName,
-  loadQcDeliveryById, setQcItemFrozen, loadFrozenPickList
+  loadQcDeliveryById, setQcItemDefer, loadDeferredPickList, qcMarkPartial
 } from '../utils/cloudSync.js'
 import { buildFrozenPickListPdf, filterByRoutes, frozenPickListFileName, frozenTotals } from '../utils/frozenPickListPdf.js'
 import { enablePush, pushStatus, pushSupported, verifyPushSubscription } from '../utils/push.js'
@@ -33,9 +33,11 @@ export default function QcDashboard() {
   const [counts, setCounts] = useState({ pending: 0, inProgress: 0, verifiedToday: 0, returned: 0 })
   const [list, setList] = useState(null)
   const [error, setError] = useState(false)
-  // v238: pending frozen products (for the pick list + the ❄ chip on bills)
+  // v238/v239: products still to add — Frozen (cold storage) and Pick later
+  // (other warehouse) — for the pick lists and the chips on bills.
   const [frozenRows, setFrozenRows] = useState([])
-  const [showFrozen, setShowFrozen] = useState(false)
+  const [laterRows, setLaterRows] = useState([])
+  const [pickList, setPickList] = useState(null)   // 'frozen' | 'later' | null
   const [open, setOpenRaw] = useState(() => {
     // Restore the order the QC user was working on (survives tab switch/reload).
     try { return JSON.parse(sessionStorage.getItem('qc_open_delivery') || 'null') } catch { return null }
@@ -134,8 +136,9 @@ export default function QcDashboard() {
       const [items, c] = await Promise.all([loadQcDeliveries(tab, qcDate || null), loadQcCounts()])
       setList(items); setCounts(c)
     } catch (e) { console.error(e); if (showSpinner) setError(true) }
-    // Frozen list is extra: a failure here never blocks the QC list.
-    loadFrozenPickList().then((r) => setFrozenRows(r || [])).catch((e) => console.warn('frozen list', e))
+    // Pick lists are extra: a failure here never blocks the QC list.
+    loadDeferredPickList('frozen').then((r) => setFrozenRows(r || [])).catch((e) => console.warn('frozen list', e))
+    loadDeferredPickList('later').then((r) => setLaterRows(r || [])).catch((e) => console.warn('pick later list', e))
   }
   useEffect(() => {
     refresh(true)
@@ -155,7 +158,9 @@ export default function QcDashboard() {
   const firstName = (profile?.full_name && !needsName) ? profile.full_name : ''
   const showPushBanner = push.supported && !push.subscribed && push.permission !== 'denied'
   const todayLabel = new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
-  const frozenByDelivery = frozenRows.reduce((m, r) => { m[r.deliveryId] = (m[r.deliveryId] || 0) + 1; return m }, {})
+  const byDelivery = (rows) => rows.reduce((m, r) => { m[r.deliveryId] = (m[r.deliveryId] || 0) + 1; return m }, {})
+  const frozenByDelivery = byDelivery(frozenRows)
+  const laterByDelivery = byDelivery(laterRows)
   const countFor = (val) => val === 'qc_pending' ? counts.pending : val === 'in_progress' ? counts.inProgress
     : val === 'qc_verified' ? counts.verifiedToday : counts.returned
 
@@ -187,10 +192,15 @@ export default function QcDashboard() {
 
           <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2 px-3">Tools</p>
           <nav className="space-y-1">
-            <button onClick={() => setShowFrozen(true)} className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold text-sky-700 hover:bg-sky-50">
+            <button onClick={() => setPickList('frozen')} className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold text-sky-700 hover:bg-sky-50">
               <span className="h-5 w-5 flex items-center justify-center">❄</span>
               <span className="flex-1 text-left">Frozen Pick List</span>
               <span className="text-[11px] font-bold rounded-full px-2 py-0.5 bg-sky-100 text-sky-700">{frozenRows.length}</span>
+            </button>
+            <button onClick={() => setPickList('later')} className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold text-violet-700 hover:bg-violet-50">
+              <span className="h-5 w-5 flex items-center justify-center">📦</span>
+              <span className="flex-1 text-left">Pick Later List</span>
+              <span className="text-[11px] font-bold rounded-full px-2 py-0.5 bg-violet-100 text-violet-700">{laterRows.length}</span>
             </button>
             <button onClick={() => refresh(true)} className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50">
               <Icon name="refresh" className="h-5 w-5" /> Refresh
@@ -303,10 +313,16 @@ export default function QcDashboard() {
                   </button>
                 )}
               </div>
-              <button onClick={() => setShowFrozen(true)}
-                className="w-full sm:w-auto rounded-2xl bg-sky-50 border border-sky-200 px-4 py-2 text-sm font-bold text-sky-700 hover:bg-sky-100">
-                ❄ Frozen Pick List{frozenRows.length ? ` (${frozenRows.length})` : ''}
-              </button>
+              <div className="flex gap-2 w-full sm:w-auto">
+                <button onClick={() => setPickList('frozen')}
+                  className="flex-1 sm:flex-none rounded-2xl bg-sky-50 border border-sky-200 px-3 py-2 text-sm font-bold text-sky-700 hover:bg-sky-100">
+                  ❄ Frozen{frozenRows.length ? ` (${frozenRows.length})` : ''}
+                </button>
+                <button onClick={() => setPickList('later')}
+                  className="flex-1 sm:flex-none rounded-2xl bg-violet-50 border border-violet-200 px-3 py-2 text-sm font-bold text-violet-700 hover:bg-violet-100">
+                  📦 Pick later{laterRows.length ? ` (${laterRows.length})` : ''}
+                </button>
+              </div>
             </div>
 
             {error && <p className="text-center text-sm text-red-500 py-6">Could not load.</p>}
@@ -335,9 +351,17 @@ export default function QcDashboard() {
                         <Icon name="clock" className="h-3.5 w-3.5" /> Billing: {fmtTime(d.created_at)}
                       </span>
                       {d.packed_by && <span className="block text-[11px] text-slate-500 mt-0.5">Packed by: <b>{d.packed_by}</b></span>}
-                      {frozenByDelivery[d.id] > 0 && (
-                        <span className="inline-block mt-1.5 text-[11px] font-bold rounded-full bg-sky-100 text-sky-700 px-2.5 py-0.5">
-                          ❄ {frozenByDelivery[d.id]} frozen to add
+                      {(d.qc_partial_at || frozenByDelivery[d.id] > 0 || laterByDelivery[d.id] > 0) && (
+                        <span className="flex flex-wrap gap-1.5 mt-1.5">
+                          {d.qc_partial_at && d.qc_status !== 'qc_verified' && (
+                            <span className="text-[11px] font-bold rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5">Partially verified</span>
+                          )}
+                          {frozenByDelivery[d.id] > 0 && (
+                            <span className="text-[11px] font-bold rounded-full bg-sky-100 text-sky-700 px-2.5 py-0.5">❄ {frozenByDelivery[d.id]} frozen to add</span>
+                          )}
+                          {laterByDelivery[d.id] > 0 && (
+                            <span className="text-[11px] font-bold rounded-full bg-violet-100 text-violet-700 px-2.5 py-0.5">📦 {laterByDelivery[d.id]} to pick later</span>
+                          )}
                         </span>
                       )}
                     </span>
@@ -368,10 +392,14 @@ export default function QcDashboard() {
         </div>
       </nav>
 
-      {showFrozen && (
-        <FrozenPickModal rows={frozenRows} printedBy={firstName}
-          onClose={() => setShowFrozen(false)}
-          onReload={async () => { const r = await loadFrozenPickList(); setFrozenRows(r || []); return r || [] }} />
+      {pickList && (
+        <FrozenPickModal key={pickList} kind={pickList} rows={pickList === 'later' ? laterRows : frozenRows} printedBy={firstName}
+          onClose={() => setPickList(null)}
+          onReload={async () => {
+            const r = (await loadDeferredPickList(pickList)) || []
+            if (pickList === 'later') setLaterRows(r); else setFrozenRows(r)
+            return r
+          }} />
       )}
 
       {showNamePrompt && (
@@ -503,6 +531,7 @@ function QcBadge({ status }) {
   const map = {
     qc_pending: ['Pending', 'bg-amber-50 text-amber-700', 'bg-amber-400'],
     in_progress: ['In Progress', 'bg-blue-50 text-blue-700', 'bg-blue-500'],
+    qc_partial: ['Partially verified', 'bg-amber-50 text-amber-800', 'bg-amber-500'],
     qc_verified: ['Verified', 'bg-green-50 text-green-700', 'bg-green-500'],
     qc_returned: ['Returned', 'bg-red-50 text-red-700', 'bg-red-500']
   }
@@ -523,7 +552,9 @@ function fmtTime(iso) {
 function QcDetail({ delivery, qcUser, onBack, onDone }) {
   const [items, setItems] = useState(null)
   const [packedBy, setPackedBy] = useState(delivery.packed_by || '')
-  const [checks, setChecks] = useState({})
+  // v239: a partially verified bill remembers its checklist.
+  const [checks, setChecks] = useState(() => (delivery.qc_partial_checklist && typeof delivery.qc_partial_checklist === 'object') ? delivery.qc_partial_checklist : {})
+  const [partialAt, setPartialAt] = useState(delivery.qc_partial_at || null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(false)
   const [errorModal, setErrorModal] = useState(null) // item being error-reported
@@ -556,22 +587,28 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
 
   const verifyProduct = (item) => patchItem(item, { qc_state: 'verified', qc_error_type: null })
 
-  // v238: Frozen = kept in cold storage; the product stays "to add" (and the
-  // bill In Progress) until QC verifies it has been added.
-  const toggleFrozen = async (item, frozen) => {
-    const before = !!item.qc_frozen
-    setItems((cur) => cur.map((x) => x.id === item.id ? { ...x, qc_frozen: frozen } : x))
+  // v238/v239: Frozen (cold storage) or Pick later (other warehouse): the
+  // product stays "to add" (bill In Progress) until QC verifies it was added.
+  const toggleDefer = async (item, kind, on) => {
+    const before = { qc_frozen: !!item.qc_frozen, qc_pick_later: !!item.qc_pick_later }
+    const next = kind === 'frozen'
+      ? { qc_frozen: on, qc_pick_later: on ? false : before.qc_pick_later }
+      : { qc_pick_later: on, qc_frozen: on ? false : before.qc_frozen }
+    setItems((cur) => cur.map((x) => x.id === item.id ? { ...x, ...next } : x))
     try {
-      await setQcItemFrozen(item.id, frozen)
+      await setQcItemDefer(item.id, kind, on)
       await markQcInProgress(delivery)
     } catch (e) {
-      setItems((cur) => cur.map((x) => x.id === item.id ? { ...x, qc_frozen: before } : x))
-      alert(e?.message === 'FROZEN_NOT_INSTALLED'
-        ? 'Frozen marking is not switched on yet. Ask Admin to run sql/79_qc_frozen_items.sql in Supabase.'
+      setItems((cur) => cur.map((x) => x.id === item.id ? { ...x, ...before } : x))
+      alert(e?.message === 'DEFER_NOT_INSTALLED'
+        ? `This button is not switched on yet. Ask Admin to run ${kind === 'frozen' ? 'sql/79_qc_frozen_items.sql' : 'sql/80_qc_pick_later_partial.sql'} in Supabase.`
         : 'Could not save. Try again.')
     }
   }
-  const frozenLeft = (items || []).filter((i) => i.qc_frozen && i.qc_state !== 'verified' && i.qc_state !== 'error').length
+  const isWaiting = (i) => (i.qc_frozen || i.qc_pick_later) && i.qc_state !== 'verified' && i.qc_state !== 'error'
+  const frozenLeft = (items || []).filter((i) => i.qc_frozen && isWaiting(i)).length
+  const laterLeft = (items || []).filter((i) => i.qc_pick_later && isWaiting(i)).length
+  const deferLeft = frozenLeft + laterLeft
   const unverifyProduct = (item) => patchItem(item, { qc_state: 'pending' })
 
   const doVerify = async () => {
@@ -581,8 +618,27 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
     catch (e) { console.error(e); alert('Could not verify. Try again.'); setBusy(false) }
   }
 
-  const statusNow = isVerified ? 'qc_verified' : (processed > 0 ? 'in_progress' : 'qc_pending')
   const remaining = total - processed
+  // v239: everything is checked except products still to add.
+  const onlyDeferredLeft = !allProcessed && deferLeft > 0 && deferLeft === remaining
+  const canPartial = onlyDeferredLeft && !!packedBy && allRequiredChecked && !isVerified && !partialAt
+  const doPartial = async () => {
+    if (!canPartial) return
+    setBusy(true)
+    try {
+      await qcMarkPartial(delivery, packedBy, checks)
+      setPartialAt(new Date().toISOString())
+      onDone()
+    } catch (e) {
+      console.error(e)
+      alert(e?.message === 'PARTIAL_NOT_INSTALLED'
+        ? 'Partial verification is not switched on yet. Ask Admin to run sql/80_qc_pick_later_partial.sql in Supabase.'
+        : 'Could not save. Try again.')
+      setBusy(false)
+    }
+  }
+  const statusNow = isVerified ? 'qc_verified' : partialAt ? 'qc_partial' : (processed > 0 ? 'in_progress' : 'qc_pending')
+  const actionProps = { canVerify, busy, doVerify, onlyDeferredLeft, canPartial, doPartial, partialAt, allProcessed, remaining, frozenLeft, laterLeft, packedBy, allRequiredChecked }
 
   return (
     <div className="min-h-screen pb-36 lg:pb-10" style={{ background: QC_BG }}>
@@ -629,10 +685,13 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
             {items && (
               <div className="space-y-3">
                 {items.map((it) => {
-                  const frozenWaiting = it.qc_frozen && it.qc_state !== 'verified' && it.qc_state !== 'error'
+                  const waiting = isWaiting(it)
+                  const frozenWaiting = waiting && it.qc_frozen
+                  const laterWaiting = waiting && !it.qc_frozen && it.qc_pick_later
                   const cardCls = it.qc_state === 'verified' ? 'border-green-200 bg-green-50'
                     : it.qc_state === 'error' ? 'border-amber-200 bg-amber-50'
-                    : frozenWaiting ? 'border-sky-200 bg-sky-50' : 'border-slate-100 bg-slate-50'
+                    : frozenWaiting ? 'border-sky-200 bg-sky-50'
+                    : laterWaiting ? 'border-violet-200 bg-violet-50' : 'border-slate-100 bg-slate-50'
                   return (
                   <div key={it.id} className={`rounded-2xl border p-4 ${cardCls}`}>
                     <div className="flex items-start justify-between gap-3">
@@ -645,15 +704,19 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
                             <span className="text-xs font-semibold text-indigo-500">{it.unit}</span>
                           </span>
                           {it.qc_frozen && <span className="text-[11px] font-bold rounded-full bg-sky-100 text-sky-700 px-2.5 py-1">❄ Frozen</span>}
+                          {!it.qc_frozen && it.qc_pick_later && <span className="text-[11px] font-bold rounded-full bg-violet-100 text-violet-700 px-2.5 py-1">📦 Pick later</span>}
                         </div>
                         {frozenWaiting && (
                           <p className="text-[12px] text-sky-800 mt-1.5">On the Frozen Pick List. Add it from cold storage, then tap Verify.</p>
+                        )}
+                        {laterWaiting && (
+                          <p className="text-[12px] text-violet-800 mt-1.5">On the Pick Later List. Add it from the other warehouse, then tap Verify.</p>
                         )}
                         {it.qc_state === 'error' && (
                           <p className="text-[12px] text-amber-700 mt-1.5">⚠ {it.qc_error_type}{it.qc_remarks ? ` — ${it.qc_remarks}` : ''}</p>
                         )}
                       </div>
-                      <StateChip state={frozenWaiting ? 'frozen' : it.qc_state} />
+                      <StateChip state={frozenWaiting ? 'frozen' : laterWaiting ? 'later' : it.qc_state} />
                     </div>
                     {!isVerified && (
                       <div className="flex flex-wrap gap-2 mt-3">
@@ -662,17 +725,24 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
                             className="flex-1 sm:flex-none text-xs font-bold text-slate-600 bg-white border border-slate-200 rounded-xl px-4 py-2 hover:bg-slate-50">Undo</button>
                         ) : (
                           <button onClick={() => verifyProduct(it)}
-                            className="flex-1 sm:flex-none text-xs font-bold text-white bg-green-600 rounded-xl px-4 py-2 hover:bg-green-700">{frozenWaiting ? '✓ Added — Verify' : '✓ Verify'}</button>
+                            className="flex-1 sm:flex-none text-xs font-bold text-white bg-green-600 rounded-xl px-4 py-2 hover:bg-green-700">{waiting ? '✓ Added — Verify' : '✓ Verify'}</button>
                         )}
                         <button onClick={() => setErrorModal(it)}
                           className="flex-1 sm:flex-none text-xs font-bold text-amber-700 bg-white border border-amber-200 rounded-xl px-4 py-2 hover:bg-amber-50">⚠ Report Error</button>
                         {it.qc_state !== 'verified' && it.qc_state !== 'error' && (
                           it.qc_frozen ? (
-                            <button onClick={() => toggleFrozen(it, false)}
+                            <button onClick={() => toggleDefer(it, 'frozen', false)}
                               className="flex-1 sm:flex-none text-xs font-bold text-sky-700 bg-white border border-sky-200 rounded-xl px-4 py-2 hover:bg-sky-50">Not frozen</button>
+                          ) : it.qc_pick_later ? (
+                            <button onClick={() => toggleDefer(it, 'later', false)}
+                              className="flex-1 sm:flex-none text-xs font-bold text-violet-700 bg-white border border-violet-200 rounded-xl px-4 py-2 hover:bg-violet-50">Pick now</button>
                           ) : (
-                            <button onClick={() => toggleFrozen(it, true)}
-                              className="flex-1 sm:flex-none text-xs font-bold text-sky-700 bg-white border border-sky-200 rounded-xl px-4 py-2 hover:bg-sky-50">❄ Frozen</button>
+                            <>
+                              <button onClick={() => toggleDefer(it, 'frozen', true)}
+                                className="flex-1 sm:flex-none text-xs font-bold text-sky-700 bg-white border border-sky-200 rounded-xl px-4 py-2 hover:bg-sky-50">❄ Frozen</button>
+                              <button onClick={() => toggleDefer(it, 'later', true)}
+                                className="flex-1 sm:flex-none text-xs font-bold text-violet-700 bg-white border border-violet-200 rounded-xl px-4 py-2 hover:bg-violet-50">📦 Pick later</button>
+                            </>
                           )
                         )}
                       </div>
@@ -712,8 +782,7 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
             {/* Verify (desktop: in the column; phones: fixed at the bottom) */}
             {!isVerified && (
               <div className="hidden lg:block">
-                <VerifyButton onClick={doVerify} disabled={!canVerify || busy} busy={busy} />
-                {!canVerify && !busy && <VerifyHint allProcessed={allProcessed} remaining={remaining} frozenLeft={frozenLeft} packedBy={packedBy} />}
+                <QcActions {...actionProps} />
               </div>
             )}
             {isVerified && (
@@ -729,8 +798,7 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
       {!isVerified && (
         <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 safe-bottom">
           <div className="mx-3 mb-3 rounded-3xl bg-white shadow-2xl border border-slate-100 p-3">
-            <VerifyButton onClick={doVerify} disabled={!canVerify || busy} busy={busy} />
-            {!canVerify && !busy && <VerifyHint allProcessed={allProcessed} remaining={remaining} frozenLeft={frozenLeft} packedBy={packedBy} />}
+            <QcActions {...actionProps} />
           </div>
         </div>
       )}
@@ -755,18 +823,52 @@ function VerifyButton({ onClick, disabled, busy }) {
   )
 }
 
-function VerifyHint({ allProcessed, remaining, frozenLeft = 0, packedBy }) {
-  if (!allProcessed && frozenLeft > 0 && frozenLeft === remaining) {
+function fmtShort(iso) {
+  if (!iso) return ''
+  const d = new Date(iso)
+  const p = (n) => String(n).padStart(2, '0')
+  let h = d.getHours(); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12
+  return `${p(d.getDate())}/${p(d.getMonth() + 1)}, ${h}:${p(d.getMinutes())} ${ap}`
+}
+
+// v239: bottom action area — Partially Verify while only Frozen / Pick-later
+// products are left; the full QC Verify once everything has been added.
+function QcActions({ canVerify, busy, doVerify, onlyDeferredLeft, canPartial, doPartial, partialAt, allProcessed, remaining, frozenLeft, laterLeft, packedBy, allRequiredChecked }) {
+  const toAdd = [frozenLeft ? `❄ ${frozenLeft} frozen` : '', laterLeft ? `📦 ${laterLeft} pick later` : ''].filter(Boolean).join(' · ')
+
+  if (onlyDeferredLeft && !partialAt) {
     return (
-      <p className="text-center text-[11px] text-sky-700 mt-2">
-        ❄ {frozenLeft} frozen product{frozenLeft === 1 ? '' : 's'} to add from cold storage, then tap Verify on {frozenLeft === 1 ? 'it' : 'each'}.
-      </p>
+      <>
+        <button onClick={doPartial} disabled={!canPartial || busy}
+          className="w-full rounded-2xl bg-amber-500 text-white py-3.5 font-bold shadow-lg hover:bg-amber-600 disabled:bg-slate-300 disabled:shadow-none">
+          {busy ? 'Saving…' : 'Partially Verify'}
+        </button>
+        <p className="text-center text-[11px] text-slate-500 mt-2">
+          {!packedBy ? 'Select who packed this order' : !allRequiredChecked ? 'Complete all required checks' : `To add later: ${toAdd}. The bill stays In Progress.`}
+        </p>
+      </>
+    )
+  }
+  if (onlyDeferredLeft && partialAt) {
+    return (
+      <>
+        <div className="rounded-2xl bg-amber-50 border border-amber-200 px-3 py-2 mb-2 text-center">
+          <p className="text-[12px] font-bold text-amber-800">Partially verified · {fmtShort(partialAt)}</p>
+          <p className="text-[11px] text-amber-700">Still to add: {toAdd}. Tap “Added — Verify” on each, then QC Verify.</p>
+        </div>
+        <VerifyButton onClick={doVerify} disabled busy={false} />
+      </>
     )
   }
   return (
-    <p className="text-center text-[11px] text-slate-400 mt-2">
-      {!allProcessed ? `${remaining} product(s) still pending${frozenLeft ? ` (❄ ${frozenLeft} frozen)` : ''}` : !packedBy ? 'Select who packed this order' : 'Complete all required checks'} to verify.
-    </p>
+    <>
+      <VerifyButton onClick={doVerify} disabled={!canVerify || busy} busy={busy} />
+      {!canVerify && !busy && (
+        <p className="text-center text-[11px] text-slate-400 mt-2">
+          {!allProcessed ? `${remaining} product(s) still pending` : !packedBy ? 'Select who packed this order' : 'Complete all required checks'} to verify.
+        </p>
+      )}
+    </>
   )
 }
 
@@ -774,6 +876,7 @@ function StateChip({ state }) {
   if (state === 'verified') return <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-white text-green-700 border border-green-200 shrink-0">✓ Verified</span>
   if (state === 'error') return <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-white text-amber-700 border border-amber-200 shrink-0">⚠ Error</span>
   if (state === 'frozen') return <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-white text-sky-700 border border-sky-200 shrink-0">❄ To add</span>
+  if (state === 'later') return <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-white text-violet-700 border border-violet-200 shrink-0">📦 To add</span>
   return <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-white text-slate-500 border border-slate-200 shrink-0">⏳ Pending</span>
 }
 
@@ -813,7 +916,18 @@ function ErrorModal({ item, onClose, onSave }) {
 }
 
 // ── v238: Frozen Pick List (choose routes → Download PDF / Print) ───────────
-function FrozenPickModal({ rows: initialRows, printedBy, onClose, onReload }) {
+const PICK_UI = {
+  frozen: { icon: '❄', title: 'Frozen Pick List', sub: 'Frozen products still to add, on bills that are not QC verified yet.', empty: 'No frozen products waiting. Mark a product ❄ Frozen on a bill to add it here.', tone: 'sky' },
+  later: { icon: '📦', title: 'Pick Later List', sub: 'Products to pick from the other warehouse, on bills that are not QC verified yet.', empty: 'Nothing to pick later. Mark a product 📦 Pick later on a bill to add it here.', tone: 'violet' }
+}
+const TONE = {
+  sky: { tile: 'bg-sky-100 text-sky-700', on: 'bg-sky-600 text-white border-sky-600', outline: 'border-sky-200 text-sky-700', solid: 'bg-sky-600', spin: 'border-sky-100 border-t-sky-600' },
+  violet: { tile: 'bg-violet-100 text-violet-700', on: 'bg-violet-600 text-white border-violet-600', outline: 'border-violet-200 text-violet-700', solid: 'bg-violet-600', spin: 'border-violet-100 border-t-violet-600' }
+}
+
+function FrozenPickModal({ kind = 'frozen', rows: initialRows, printedBy, onClose, onReload }) {
+  const ui = PICK_UI[kind] || PICK_UI.frozen
+  const T = TONE[ui.tone]
   const [rows, setRows] = useState(initialRows || [])
   const [loading, setLoading] = useState(false)
   const routeCounts = useMemo(() => {
@@ -835,14 +949,15 @@ function FrozenPickModal({ rows: initialRows, printedBy, onClose, onReload }) {
   const routesLabel = picked.size === 0 ? 'All routes' : Array.from(picked).join(', ')
   const toggle = (route) => setPicked((cur) => { const n = new Set(cur); n.has(route) ? n.delete(route) : n.add(route); return n })
 
-  const makeDoc = () => buildFrozenPickListPdf(chosen, { routesLabel, printedBy })
-  const download = () => { try { makeDoc().save(frozenPickListFileName()) } catch (e) { console.error(e); alert('Could not create the PDF.') } }
+  const makeDoc = () => buildFrozenPickListPdf(chosen, { routesLabel, printedBy, kind })
+  const fileName = () => frozenPickListFileName(new Date(), kind)
+  const download = () => { try { makeDoc().save(fileName()) } catch (e) { console.error(e); alert('Could not create the PDF.') } }
   const print = () => {
     try {
       const doc = makeDoc(); doc.autoPrint()
       const url = doc.output('bloburl')
       const w = window.open(url, '_blank')
-      if (!w) doc.save(frozenPickListFileName())   // pop-up blocked → download instead
+      if (!w) doc.save(fileName())   // pop-up blocked → download instead
     } catch (e) { console.error(e); alert('Could not print the PDF.') }
   }
 
@@ -850,17 +965,17 @@ function FrozenPickModal({ rows: initialRows, printedBy, onClose, onReload }) {
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 p-0 sm:p-4" onClick={onClose}>
       <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl p-5 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-start gap-3 mb-4">
-          <div className="h-11 w-11 rounded-2xl bg-sky-100 text-sky-700 flex items-center justify-center text-xl shrink-0">❄</div>
+          <div className={`h-11 w-11 rounded-2xl flex items-center justify-center text-xl shrink-0 ${T.tile}`}>{ui.icon}</div>
           <div className="min-w-0 flex-1">
-            <h3 className="font-bold text-slate-900 text-lg leading-tight">Frozen Pick List</h3>
-            <p className="text-[12px] text-slate-500">Frozen products still to add, on bills that are not QC verified yet.</p>
+            <h3 className="font-bold text-slate-900 text-lg leading-tight">{ui.title}</h3>
+            <p className="text-[12px] text-slate-500">{ui.sub}</p>
           </div>
           <button onClick={onClose} aria-label="Close" className="h-9 w-9 rounded-full hover:bg-slate-100 text-slate-500 text-lg">✕</button>
         </div>
 
-        {loading && rows.length === 0 && (<div className="py-8 flex justify-center"><div className="h-6 w-6 rounded-full border-4 border-sky-100 border-t-sky-600 animate-spin" /></div>)}
+        {loading && rows.length === 0 && (<div className="py-8 flex justify-center"><div className={`h-6 w-6 rounded-full border-4 animate-spin ${T.spin}`} /></div>)}
         {!loading && rows.length === 0 && (
-          <p className="text-center text-sm text-slate-400 py-8">No frozen products waiting. Mark a product ❄ Frozen on a bill to add it here.</p>
+          <p className="text-center text-sm text-slate-400 py-8">{ui.empty}</p>
         )}
 
         {rows.length > 0 && (
@@ -868,12 +983,12 @@ function FrozenPickModal({ rows: initialRows, printedBy, onClose, onReload }) {
             <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">Routes</p>
             <div className="flex flex-wrap gap-2 mb-4">
               <button onClick={() => setPicked(new Set())}
-                className={`rounded-2xl px-3 py-2 text-xs font-bold border ${picked.size === 0 ? 'bg-sky-600 text-white border-sky-600' : 'bg-white text-slate-600 border-slate-200'}`}>
+                className={`rounded-2xl px-3 py-2 text-xs font-bold border ${picked.size === 0 ? T.on : 'bg-white text-slate-600 border-slate-200'}`}>
                 All routes ({rows.length})
               </button>
               {routeCounts.map(([route, n]) => (
                 <button key={route} onClick={() => toggle(route)}
-                  className={`rounded-2xl px-3 py-2 text-xs font-bold border ${picked.has(route) ? 'bg-sky-600 text-white border-sky-600' : 'bg-white text-slate-600 border-slate-200'}`}>
+                  className={`rounded-2xl px-3 py-2 text-xs font-bold border ${picked.has(route) ? T.on : 'bg-white text-slate-600 border-slate-200'}`}>
                   {route} ({n})
                 </button>
               ))}
@@ -894,12 +1009,12 @@ function FrozenPickModal({ rows: initialRows, printedBy, onClose, onReload }) {
 
             <div className="flex gap-2">
               <button onClick={download} disabled={chosen.length === 0}
-                className="flex-1 rounded-2xl border border-sky-200 bg-white py-3 font-bold text-sky-700 disabled:opacity-40">⬇ Download PDF</button>
+                className={`flex-1 rounded-2xl border bg-white py-3 font-bold disabled:opacity-40 ${T.outline}`}>⬇ Download PDF</button>
               <button onClick={print} disabled={chosen.length === 0}
-                className="flex-1 rounded-2xl bg-sky-600 py-3 font-bold text-white disabled:bg-slate-300">🖨 Print</button>
+                className={`flex-1 rounded-2xl py-3 font-bold text-white disabled:bg-slate-300 ${T.solid}`}>🖨 Print</button>
             </div>
             <p className="text-center text-[11px] text-slate-400 mt-3">
-              After adding, open each bill under In Progress, tap “Added — Verify” on the frozen product, then QC Verify the bill.
+              After adding, open each bill under In Progress, tap “Added — Verify” on the product, then QC Verify the bill.
             </p>
           </>
         )}

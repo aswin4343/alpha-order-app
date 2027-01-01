@@ -65,7 +65,14 @@ function fmtQty(q) {
  * Build the PDF. rows = loadFrozenPickList() output (already route-filtered).
  * opts: { routesLabel, printedBy }
  */
+// v239: the same sheet serves both lists.
+export const PICK_LIST_KINDS = {
+  frozen: { title: 'FROZEN PICK LIST', place: 'Cold storage pick', totals: '1. Pick from cold storage (totals)', file: 'Frozen Pick List' },
+  later: { title: 'PICK LATER LIST', place: 'Other warehouse pick (pick later)', totals: '1. Pick from the other warehouse (totals)', file: 'Pick Later List' }
+}
+
 export function buildFrozenPickListPdf(rows, opts = {}) {
+  const K = PICK_LIST_KINDS[opts.kind] || PICK_LIST_KINDS.frozen
   const doc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' })
   const W = 210, H = 297, M = 12
   let y = M
@@ -76,13 +83,13 @@ export function buildFrozenPickListPdf(rows, opts = {}) {
 
   const header = (first) => {
     doc.setFont('helvetica', 'bold'); doc.setFontSize(first ? 16 : 11)
-    doc.text('FROZEN PICK LIST', M, y + (first ? 6 : 4))
+    doc.text(K.title, M, y + (first ? 6 : 4))
     doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5)
     doc.text(`Printed ${fmtNow()}${opts.printedBy ? ' · ' + opts.printedBy : ''}`, W - M, y + 4, { align: 'right' })
     y += first ? 10 : 7
     if (first) {
       doc.setFontSize(9.5)
-      doc.text(`Alpha Trade Links · Cold storage pick · Routes: ${opts.routesLabel || 'All routes'}`, M, y + 2)
+      doc.text(`Alpha Trade Links · ${K.place} · Routes: ${opts.routesLabel || 'All routes'}`, M, y + 2)
       y += 5
       doc.text(`${totals.length} product${totals.length === 1 ? '' : 's'} · ${shopCount} shop${shopCount === 1 ? '' : 's'} · ${rows.length} line${rows.length === 1 ? '' : 's'}`, M, y + 2)
       y += 5
@@ -108,7 +115,7 @@ export function buildFrozenPickListPdf(rows, opts = {}) {
 
   // ── 1. Totals ──────────────────────────────────────────────────────────
   doc.setFont('helvetica', 'bold'); doc.setFontSize(11)
-  doc.text('1. Pick from cold storage (totals)', M, y + 2); y += 6
+  doc.text(K.totals, M, y + 2); y += 6
   doc.setFontSize(8.5); doc.setFillColor(238, 240, 248); doc.rect(M, y - 3.8, W - 2 * M, 6, 'F')
   doc.text('#', M + 2, y); doc.text('Product', M + 10, y)
   doc.text('Total qty', W - M - 64, y); doc.text('Shops', W - M - 30, y, { align: 'center' }); doc.text('Picked', W - M - 11, y, { align: 'center' })
@@ -174,7 +181,8 @@ export function buildFrozenPickListPdf(rows, opts = {}) {
   return doc
 }
 
-export function frozenPickListFileName(d = new Date()) {
+export function frozenPickListFileName(d = new Date(), kind = 'frozen') {
   const p = (n) => String(n).padStart(2, '0')
-  return `Frozen Pick List ${p(d.getDate())}-${p(d.getMonth() + 1)}-${d.getFullYear()} ${p(d.getHours())}${p(d.getMinutes())}.pdf`
+  const K = PICK_LIST_KINDS[kind] || PICK_LIST_KINDS.frozen
+  return `${K.file} ${p(d.getDate())}-${p(d.getMonth() + 1)}-${d.getFullYear()} ${p(d.getHours())}${p(d.getMinutes())}.pdf`
 }
