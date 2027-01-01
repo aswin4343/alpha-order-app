@@ -56,7 +56,15 @@ async function syncProductsFromCloud(localProducts) {
     const meta = await getCatalogueMeta()
     if (!meta || !meta.product_count) return null // cloud not populated yet
     const localVersion = Number(localStorage.getItem(CAT_VERSION_KEY) || 0)
-    if (meta.version <= localVersion && localProducts && localProducts.length) {
+    // v241: a cloud catalogue always carries current_price_revision_id
+    // (migration 74). A local list with none of them is the bundled starter
+    // list (no prices) or a very old cache — download again even if the saved
+    // version number says "up to date". Without this, a device whose product
+    // cache was reset kept the starter list forever: no price tags and no
+    // "🔒 Approved" prices.
+    const looksStale = !!(localProducts && localProducts.length) &&
+      !localProducts.some((p) => p && p.current_price_revision_id != null)
+    if (!looksStale && meta.version <= localVersion && localProducts && localProducts.length) {
       return null // already up to date
     }
     const fresh = await fetchAllCloudProducts()
@@ -228,6 +236,9 @@ export function AppProvider({ children }) {
           await bulkPut('products', seedProducts)
           await bulkPut('customers', seedCustomers)
           localStorage.setItem(SEEDED_KEY, '1')
+          // v241: the starter list is not the cloud catalogue — forget the
+          // saved version so the real catalogue is downloaded next.
+          localStorage.removeItem(CAT_VERSION_KEY)
         }
         const [p, c] = await Promise.all([getAll('products'), getAll('customers')])
         // Backward compatibility: existing customers get a default credit term.
