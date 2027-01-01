@@ -4,7 +4,7 @@ import {
   loadQcDeliveries, loadQcCounts, loadQcItemsWithState, saveQcItemState,
   markQcInProgress, qcVerifyGroup, PACKING_STAFF, QC_ERROR_TYPES, updateMyName,
   loadQcDeliveryById, setQcItemDefer, loadDeferredPickList, qcMarkPartial,
-  loadQcPickers, addQcPicker, setQcPickerActive, loadPickerPerformanceData
+  loadQcPickers, addQcPicker, setQcPickerActive, loadPickerPerformanceData, qcSetCartons
 } from '../utils/cloudSync.js'
 import { buildPickerPerformance, pickerPerformanceSheets, fmtDateTimeShort } from '../utils/pickerPerformance.js'
 import { exportMultiSheet } from '../utils/excel.js'
@@ -363,8 +363,11 @@ export default function QcDashboard() {
                         <Icon name="clock" className="h-3.5 w-3.5" /> Billing: {fmtTime(d.created_at)}
                       </span>
                       {d.packed_by && <span className="block text-[11px] text-slate-500 mt-0.5">Packed by: <b>{d.packed_by}</b></span>}
-                      {(d.qc_partial_at || frozenByDelivery[d.id] > 0 || laterByDelivery[d.id] > 0) && (
+                      {(d.qc_cartons > 0 || d.qc_partial_at || frozenByDelivery[d.id] > 0 || laterByDelivery[d.id] > 0) && (
                         <span className="flex flex-wrap gap-1.5 mt-1.5">
+                          {d.qc_cartons > 0 && (
+                            <span className="text-[11px] font-bold rounded-full bg-indigo-100 text-indigo-700 px-2.5 py-0.5">📦 {d.qc_cartons} carton{d.qc_cartons === 1 ? '' : 's'}</span>
+                          )}
                           {d.qc_partial_at && d.qc_status !== 'qc_verified' && (
                             <span className="text-[11px] font-bold rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5">Partially verified</span>
                           )}
@@ -592,7 +595,12 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
   const allProcessed = total > 0 && processed === total
 
   const allRequiredChecked = REQUIRED.every((k) => checks[k])
-  const canVerify = !!packedBy && allProcessed && allRequiredChecked && !isVerified
+  // v242: how many cartons the bill was packed into — required for the final verify.
+  const [cartons, setCartons] = useState(() => (delivery.qc_cartons ? String(delivery.qc_cartons) : ''))
+  const cartonCount = /^\d+$/.test(cartons) ? Number(cartons) : 0
+  const cartonsOk = cartonCount >= 1 && cartonCount <= 999
+  const stepCartons = (d) => setCartons((c) => String(Math.min(999, Math.max(1, (/^\d+$/.test(c) ? Number(c) : 0) + d))))
+  const canVerify = !!packedBy && allProcessed && allRequiredChecked && cartonsOk && !isVerified
 
   // Update one item locally + auto-save to DB, and mark delivery in-progress.
   const patchItem = async (item, patch) => {
@@ -632,7 +640,13 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
   const doVerify = async () => {
     if (!canVerify) return
     setBusy(true)
-    try { await qcVerifyGroup(delivery, packedBy, checks); onDone() }
+    try {
+      // v242: save the carton count first. If sql/82 isn't installed yet the
+      // bill is still verified (the count just isn't stored).
+      try { await qcSetCartons(delivery, cartonCount) }
+      catch (e) { if (e?.message !== 'CARTONS_NOT_INSTALLED') throw e; console.warn('cartons not saved: run sql/82') }
+      await qcVerifyGroup(delivery, packedBy, checks); onDone()
+    }
     catch (e) { console.error(e); alert('Could not verify. Try again.'); setBusy(false) }
   }
 
@@ -645,6 +659,7 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
     setBusy(true)
     try {
       await qcMarkPartial(delivery, packedBy, checks)
+      if (cartonsOk) { try { await qcSetCartons(delivery, cartonCount) } catch (_) { /* entered again at final verify */ } }
       setPartialAt(new Date().toISOString())
       onDone()
     } catch (e) {
@@ -656,7 +671,7 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
     }
   }
   const statusNow = isVerified ? 'qc_verified' : partialAt ? 'qc_partial' : (processed > 0 ? 'in_progress' : 'qc_pending')
-  const actionProps = { canVerify, busy, doVerify, onlyDeferredLeft, canPartial, doPartial, partialAt, allProcessed, remaining, frozenLeft, laterLeft, packedBy, allRequiredChecked }
+  const actionProps = { canVerify, busy, doVerify, onlyDeferredLeft, canPartial, doPartial, partialAt, allProcessed, remaining, frozenLeft, laterLeft, packedBy, allRequiredChecked, cartonsOk }
 
   return (
     <div className="min-h-screen pb-36 lg:pb-10" style={{ background: QC_BG }}>
@@ -703,6 +718,25 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
                 <p className="text-3xl font-bold leading-tight">{processed} <span className="text-lg text-indigo-200">/ {total}</span></p>
                 <div className="h-2 rounded-full bg-indigo-400 overflow-hidden mt-3">
                   <div className="h-full bg-white transition-all" style={{ width: `${pct}%` }} />
+                </div>
+
+                {/* v242: number of cartons — required before the final QC Verify */}
+                <div className="mt-4 pt-4 border-t border-indigo-400">
+                  <p className="text-[13px] text-indigo-100">Cartons packed {!isVerified && <span className="text-white font-bold">*</span>}</p>
+                  {isVerified ? (
+                    <p className="text-3xl font-bold leading-tight">{delivery.qc_cartons || cartons || '—'} <span className="text-lg text-indigo-200">carton{(delivery.qc_cartons || cartonCount) === 1 ? '' : 's'}</span></p>
+                  ) : (
+                    <div className="flex items-center gap-2 mt-1.5">
+                      <button type="button" onClick={() => stepCartons(-1)} aria-label="One carton less"
+                        className="h-11 w-11 rounded-2xl bg-white text-indigo-700 text-2xl font-bold shrink-0 active:bg-indigo-50">−</button>
+                      <input value={cartons} inputMode="numeric" placeholder="0" aria-label="Number of cartons"
+                        onChange={(e) => setCartons(e.target.value.replace(/\D/g, '').slice(0, 3))}
+                        className={`min-w-0 flex-1 h-11 rounded-2xl bg-white text-center text-2xl font-extrabold text-indigo-800 outline-none ${!cartonsOk && allProcessed ? 'ring-4 ring-amber-300' : ''}`} />
+                      <button type="button" onClick={() => stepCartons(1)} aria-label="One carton more"
+                        className="h-11 w-11 rounded-2xl bg-white text-indigo-700 text-2xl font-bold shrink-0 active:bg-indigo-50">+</button>
+                    </div>
+                  )}
+                  {!isVerified && !cartonsOk && <p className="text-[11px] text-indigo-200 mt-1.5">How many cartons is this order packed in?</p>}
                 </div>
               </div>
             )}
@@ -858,7 +892,7 @@ function fmtShort(iso) {
 
 // v239: bottom action area — Partially Verify while only Frozen / Pick-later
 // products are left; the full QC Verify once everything has been added.
-function QcActions({ canVerify, busy, doVerify, onlyDeferredLeft, canPartial, doPartial, partialAt, allProcessed, remaining, frozenLeft, laterLeft, packedBy, allRequiredChecked }) {
+function QcActions({ canVerify, busy, doVerify, onlyDeferredLeft, canPartial, doPartial, partialAt, allProcessed, remaining, frozenLeft, laterLeft, packedBy, allRequiredChecked, cartonsOk = true }) {
   const toAdd = [frozenLeft ? `❄ ${frozenLeft} frozen` : '', laterLeft ? `📦 ${laterLeft} pick later` : ''].filter(Boolean).join(' · ')
 
   if (onlyDeferredLeft && !partialAt) {
@@ -890,7 +924,7 @@ function QcActions({ canVerify, busy, doVerify, onlyDeferredLeft, canPartial, do
       <VerifyButton onClick={doVerify} disabled={!canVerify || busy} busy={busy} />
       {!canVerify && !busy && (
         <p className="text-center text-[11px] text-slate-400 mt-2">
-          {!allProcessed ? `${remaining} product(s) still pending` : !packedBy ? 'Select who packed this order' : 'Complete all required checks'} to verify.
+          {!allProcessed ? `${remaining} product(s) still pending` : !packedBy ? 'Select who packed this order' : !allRequiredChecked ? 'Complete all required checks' : !cartonsOk ? 'Enter the number of cartons (blue box)' : 'Complete the bill'} to verify.
         </p>
       )}
     </>

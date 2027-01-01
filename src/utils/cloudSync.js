@@ -3488,29 +3488,32 @@ export const PACKING_STAFF = ['Aswin', 'Rashmi', 'Sathi', 'Bindu', 'Jishnu (Achu
 
 /** QC dashboard counts + list, filtered by qc_status. */
 const QC_DELIVERY_COLS = 'id, order_id, shop_name, route, sales_rep_name, status, qc_status, packed_by, created_at, qc_verified_at'
-const QC_PARTIAL_COLS = ', qc_partial_at, qc_partial_by, qc_partial_checklist'
-// v239: partial-verify columns come from sql/80; without them, read as before.
-let _qcPartialColsMissing = false
-function isMissingPartialCols(error) {
-  return !!error && (error.code === '42703' || /qc_partial/.test(error.message || ''))
+// v239/v242: optional columns from sql/80 (partial verify) and sql/82
+// (cartons). Reads try the richest set first and drop what isn't installed.
+const QC_OPTIONAL_COLS = [', qc_partial_at, qc_partial_by, qc_partial_checklist, qc_cartons', ', qc_partial_at, qc_partial_by, qc_partial_checklist', '']
+let _qcColsLevel = 0
+function isMissingOptionalCols(error) {
+  return !!error && (error.code === '42703' || /qc_partial|qc_cartons/.test(error.message || ''))
+}
+async function _withOptionalCols(run) {
+  for (let lvl = _qcColsLevel; lvl < QC_OPTIONAL_COLS.length; lvl++) {
+    // eslint-disable-next-line no-await-in-loop
+    const res = await run(QC_OPTIONAL_COLS[lvl])
+    if (res.error && isMissingOptionalCols(res.error) && lvl < QC_OPTIONAL_COLS.length - 1) { _qcColsLevel = lvl + 1; continue }
+    if (res.error) throw res.error
+    return res.data
+  }
+  return null
 }
 
 export async function loadQcDeliveries(qcStatus = 'qc_pending', dateStr = null) {
-  const first = await _loadQcDeliveries(qcStatus, dateStr, !_qcPartialColsMissing)
-  if (first.error && isMissingPartialCols(first.error)) {
-    _qcPartialColsMissing = true
-    const again = await _loadQcDeliveries(qcStatus, dateStr, false)
-    if (again.error) throw again.error
-    return again.data || []
-  }
-  if (first.error) throw first.error
-  return first.data || []
+  return (await _withOptionalCols((extra) => _loadQcDeliveries(qcStatus, dateStr, extra))) || []
 }
 
-async function _loadQcDeliveries(qcStatus, dateStr, withPartial) {
+async function _loadQcDeliveries(qcStatus, dateStr, extra) {
   let q = supabase
     .from('deliveries')
-    .select(QC_DELIVERY_COLS + (withPartial ? QC_PARTIAL_COLS : ''))
+    .select(QC_DELIVERY_COLS + extra)
     .eq('qc_status', qcStatus)
     .neq('status', 'cancelled')
 
@@ -3871,6 +3874,18 @@ export async function markQcInProgress(delivery) {
 }
 
 /** Verify all deliveries in a group (Ready for Delivery) with packed_by. */
+/**
+ * v242: save how many cartons the bill was packed into (on the bill's main
+ * delivery row). Throws Error('CARTONS_NOT_INSTALLED') if sql/82 is missing.
+ */
+export async function qcSetCartons(delivery, cartons) {
+  const { error } = await supabase.rpc('qc_set_cartons', { p_delivery_id: String(delivery.id), p_cartons: Number(cartons) })
+  if (error && (error.code === 'PGRST202' || error.code === '42883' || /qc_set_cartons/.test(error.message || ''))) {
+    throw new Error('CARTONS_NOT_INSTALLED')
+  }
+  if (error) throw error
+}
+
 export async function qcVerifyGroup(delivery, packedBy, checklist) {
   const ids = delivery.deliveryIds || [delivery.id]
   for (const id of ids) {
@@ -3925,15 +3940,11 @@ export async function removePushSubscription(endpoint) {
 /** Load ONE delivery by id (for QC deep-linking from a push notification). */
 export async function loadQcDeliveryById(deliveryId) {
   if (!deliveryId) return null
-  const read = (withPartial) => supabase
+  return (await _withOptionalCols((extra) => supabase
     .from('deliveries')
-    .select(QC_DELIVERY_COLS + (withPartial ? QC_PARTIAL_COLS : ''))
+    .select(QC_DELIVERY_COLS + extra)
     .eq('id', deliveryId)
-    .maybeSingle()
-  let { data, error } = await read(!_qcPartialColsMissing)
-  if (error && isMissingPartialCols(error)) { _qcPartialColsMissing = true; ({ data, error } = await read(false)) }
-  if (error) throw error
-  return data || null
+    .maybeSingle())) || null
 }
 
 // ===========================================================================
