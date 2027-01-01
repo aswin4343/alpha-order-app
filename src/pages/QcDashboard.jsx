@@ -3,8 +3,9 @@ import { useAuth } from '../context/AuthContext.jsx'
 import {
   loadQcDeliveries, loadQcCounts, loadQcItemsWithState, saveQcItemState,
   markQcInProgress, qcVerifyGroup, PACKING_STAFF, QC_ERROR_TYPES, updateMyName,
-  loadQcDeliveryById
+  loadQcDeliveryById, setQcItemFrozen, loadFrozenPickList
 } from '../utils/cloudSync.js'
+import { buildFrozenPickListPdf, filterByRoutes, frozenPickListFileName, frozenTotals } from '../utils/frozenPickListPdf.js'
 import { enablePush, pushStatus, pushSupported, verifyPushSubscription } from '../utils/push.js'
 import appIcon from '../assets/app_icon.png'
 
@@ -32,6 +33,9 @@ export default function QcDashboard() {
   const [counts, setCounts] = useState({ pending: 0, inProgress: 0, verifiedToday: 0, returned: 0 })
   const [list, setList] = useState(null)
   const [error, setError] = useState(false)
+  // v238: pending frozen products (for the pick list + the ❄ chip on bills)
+  const [frozenRows, setFrozenRows] = useState([])
+  const [showFrozen, setShowFrozen] = useState(false)
   const [open, setOpenRaw] = useState(() => {
     // Restore the order the QC user was working on (survives tab switch/reload).
     try { return JSON.parse(sessionStorage.getItem('qc_open_delivery') || 'null') } catch { return null }
@@ -130,6 +134,8 @@ export default function QcDashboard() {
       const [items, c] = await Promise.all([loadQcDeliveries(tab, qcDate || null), loadQcCounts()])
       setList(items); setCounts(c)
     } catch (e) { console.error(e); if (showSpinner) setError(true) }
+    // Frozen list is extra: a failure here never blocks the QC list.
+    loadFrozenPickList().then((r) => setFrozenRows(r || [])).catch((e) => console.warn('frozen list', e))
   }
   useEffect(() => {
     refresh(true)
@@ -146,106 +152,227 @@ export default function QcDashboard() {
       onDone={() => { setOpen(null); refresh(true) }} />
   }
 
+  const firstName = (profile?.full_name && !needsName) ? profile.full_name : ''
+  const showPushBanner = push.supported && !push.subscribed && push.permission !== 'denied'
+  const todayLabel = new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+  const frozenByDelivery = frozenRows.reduce((m, r) => { m[r.deliveryId] = (m[r.deliveryId] || 0) + 1; return m }, {})
+  const countFor = (val) => val === 'qc_pending' ? counts.pending : val === 'in_progress' ? counts.inProgress
+    : val === 'qc_verified' ? counts.verifiedToday : counts.returned
+
   return (
-    <div className="min-h-screen bg-slate-50 pb-10">
-      <header className="sticky top-0 z-20 bg-white border-b border-slate-200">
-        <div className="mx-auto max-w-4xl px-3 sm:px-6 py-2.5 flex items-center gap-2">
-          <img src={appIcon} alt="" className="h-9 w-9 rounded-lg" />
-          <div className="min-w-0 flex-1">
-            <h1 className="text-base font-bold text-slate-800">Quality Control</h1>
-            <button onClick={() => setShowNamePrompt(true)} className="text-[11px] text-slate-400 hover:text-brand-600">
-              {profile?.full_name && !needsName ? profile.full_name : 'Set your name'} ✎
-            </button>
-          </div>
-          <button onClick={() => refresh(true)} className="text-sm font-semibold text-brand-700 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">Refresh</button>
-          <button onClick={signOut} className="text-sm font-semibold text-red-600 px-2">Sign Out</button>
-        </div>
-      </header>
+    <div className="min-h-screen pb-28 lg:pb-8" style={{ background: QC_BG }}>
+      <div className="mx-auto max-w-7xl lg:flex lg:gap-6 lg:p-6">
 
-      <main className="mx-auto max-w-4xl px-3 sm:px-6 pt-4">
-        {/* Enable push notifications banner (until subscribed or denied). */}
-        {push.supported && !push.subscribed && push.permission !== 'denied' && (
-          <div className="mb-4 rounded-2xl bg-blue-50 border border-blue-200 p-3 flex items-center gap-3">
-            <div className="text-2xl">🔔</div>
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-semibold text-blue-900">Turn on QC alerts</p>
-              <p className="text-[12px] text-blue-700">Get notified the moment Billing verifies a bill — even when the app is closed.</p>
+        {/* ── Sidebar (desktop) ─────────────────────────────────────────── */}
+        <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 rounded-3xl bg-white p-5 sticky top-6 self-start" style={{ minHeight: 'calc(100vh - 3rem)' }}>
+          <div className="flex items-center gap-3 mb-8">
+            <img src={appIcon} alt="" className="h-10 w-10 rounded-xl" />
+            <div className="min-w-0">
+              <p className="font-bold text-slate-800 leading-tight">Quality Control</p>
+              <p className="text-[11px] text-slate-400">Alpha Flow</p>
             </div>
-            <button onClick={onEnablePush} disabled={pushBusy}
-              className="shrink-0 rounded-xl bg-blue-600 text-white text-sm font-bold px-3 py-2 active:bg-blue-700 disabled:bg-blue-300">
-              {pushBusy ? '…' : 'Enable'}
-            </button>
           </div>
-        )}
-        {push.supported && push.permission === 'denied' && (
-          <div className="mb-4 rounded-2xl bg-amber-50 border border-amber-200 p-3">
-            <p className="text-[12px] text-amber-800">
-              Notifications are blocked for this site. To receive QC alerts, enable notifications for this app in your browser settings.
-            </p>
-          </div>
-        )}
 
-        <div className="grid grid-cols-4 gap-2 mb-4">
-          <Stat label="Pending" value={counts.pending} color="text-amber-600" />
-          <Stat label="In Progress" value={counts.inProgress} color="text-blue-600" />
-          <Stat label="Verified Today" value={counts.verifiedToday} color="text-green-600" />
-          <Stat label="Returned" value={counts.returned} color="text-red-600" />
-        </div>
-
-        <div className="flex gap-1.5 mb-3 flex-wrap">
-          {QC_TABS.map(([val, label]) => (
-            <button key={val} onClick={() => setTab(val)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold ${tab===val ? 'bg-brand-600 text-white' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'}`}>
-              {label}
-            </button>
-          ))}
-        </div>
-
-        {/* Date filter */}
-        <div className="flex items-center gap-2 mb-3 flex-wrap">
-          <input
-            type="date"
-            value={qcDate}
-            onChange={(e) => setQcDate(e.target.value)}
-            className="rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-brand-500 bg-white"
-          />
-          <button
-            onClick={() => setQcDate(new Date().toISOString().slice(0, 10))}
-            className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white border border-slate-200 text-slate-600 hover:bg-slate-50">
-            Today
-          </button>
-          {qcDate && (
-            <button
-              onClick={() => setQcDate('')}
-              className="px-3 py-1.5 rounded-lg text-xs font-bold text-brand-700 border border-slate-200 hover:bg-slate-50">
-              Clear
-            </button>
-          )}
-          <span className="text-xs text-slate-400">
-            {qcDate ? `Showing ${qcDate}${tab === 'qc_verified' ? ' (verified)' : ''}` : 'Showing all dates'}
-          </span>
-        </div>
-
-        {error && <p className="text-center text-sm text-red-500 py-6">Could not load.</p>}
-        {!list && !error && (<div className="py-10 flex justify-center"><div className="h-7 w-7 rounded-full border-4 border-brand-100 border-t-brand-600 animate-spin" /></div>)}
-        {list && list.length === 0 && (<p className="text-center text-sm text-slate-400 py-10">Nothing here.</p>)}
-        {list && (
-          <div className="space-y-2 lg:space-y-0 lg:grid lg:grid-cols-2 lg:gap-2">
-            {list.map((d) => (
-              <button key={d.id} onClick={() => setOpen(d)}
-                className="w-full text-left rounded-2xl bg-white shadow-card border border-slate-100 p-3.5 hover:bg-slate-50">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="font-semibold text-slate-800 truncate">{d.shop_name}</p>
-                  <QcBadge status={d.qc_status} />
-                </div>
-                <p className="text-[11px] text-slate-400 truncate mt-0.5">{d.route || 'No route'} · {d.sales_rep_name || ''}</p>
-                <p className="text-[10px] text-slate-400 mt-0.5">Billing: {fmtTime(d.created_at)}</p>
-                {d.packed_by && <p className="text-[11px] text-slate-500 mt-0.5">Packed by: <b>{d.packed_by}</b></p>}
+          <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2 px-3">Menu</p>
+          <nav className="space-y-1 mb-6">
+            {QC_TABS.map(([val]) => (
+              <button key={val} onClick={() => setTab(val)}
+                className={`w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold transition ${tab === val ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-600 hover:bg-slate-50'}`}>
+                <TabIcon val={val} className="h-5 w-5" />
+                <span className="flex-1 text-left">{TAB_NAMES[val]}</span>
+                <span className={`text-[11px] font-bold rounded-full px-2 py-0.5 ${tab === val ? 'bg-white text-indigo-700' : 'bg-slate-100 text-slate-500'}`}>{countFor(val)}</span>
               </button>
             ))}
+          </nav>
+
+          <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2 px-3">Tools</p>
+          <nav className="space-y-1">
+            <button onClick={() => setShowFrozen(true)} className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold text-sky-700 hover:bg-sky-50">
+              <span className="h-5 w-5 flex items-center justify-center">❄</span>
+              <span className="flex-1 text-left">Frozen Pick List</span>
+              <span className="text-[11px] font-bold rounded-full px-2 py-0.5 bg-sky-100 text-sky-700">{frozenRows.length}</span>
+            </button>
+            <button onClick={() => refresh(true)} className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50">
+              <Icon name="refresh" className="h-5 w-5" /> Refresh
+            </button>
+            <button onClick={() => setShowNamePrompt(true)} className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50">
+              <Icon name="user" className="h-5 w-5" /> Edit my name
+            </button>
+            <button onClick={signOut} className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-sm font-semibold text-red-600 hover:bg-red-50">
+              <Icon name="logout" className="h-5 w-5" /> Sign Out
+            </button>
+          </nav>
+
+          <div className="mt-auto rounded-3xl bg-slate-900 text-white p-4">
+            <p className="text-[11px] text-slate-400">Signed in as</p>
+            <p className="font-bold truncate">{firstName || 'Set your name'}</p>
+            <p className="text-[11px] text-slate-400 mt-2">{counts.verifiedToday} bill{counts.verifiedToday === 1 ? '' : 's'} verified today</p>
           </div>
-        )}
-      </main>
+        </aside>
+
+        {/* ── Main ──────────────────────────────────────────────────────── */}
+        <main className="flex-1 min-w-0 px-4 pt-4 lg:p-0">
+          {/* Top bar */}
+          <div className="flex items-center gap-3 mb-5">
+            <img src={appIcon} alt="" className="h-10 w-10 rounded-xl lg:hidden" />
+            <div className="min-w-0 flex-1">
+              <h1 className="text-lg lg:text-2xl font-bold text-slate-900 truncate">
+                <span className="lg:hidden">Quality Control</span>
+                <span className="hidden lg:inline">QC Dashboard</span>
+              </h1>
+              <p className="text-[12px] text-slate-400 truncate">{todayLabel}</p>
+            </div>
+            {showPushBanner && (
+              <button onClick={onEnablePush} disabled={pushBusy} title="Turn on QC alerts"
+                className="relative h-11 w-11 rounded-full bg-white hidden lg:flex items-center justify-center text-slate-600 shadow-sm">
+                <Icon name="bell" className="h-5 w-5" />
+                <span className="absolute top-2.5 right-3 h-2 w-2 rounded-full bg-red-500" />
+              </button>
+            )}
+            <button onClick={() => setShowNamePrompt(true)} className="flex items-center gap-2 rounded-full bg-white pl-1 pr-3 py-1 shadow-sm">
+              <span className="h-9 w-9 rounded-full bg-indigo-100 text-indigo-700 font-bold flex items-center justify-center">
+                {(firstName || '?').trim().charAt(0).toUpperCase()}
+              </span>
+              <span className="hidden sm:block text-left">
+                <span className="block text-sm font-semibold text-slate-800 leading-tight truncate" style={{ maxWidth: 160 }}>{firstName || 'Set your name'}</span>
+                <span className="block text-[11px] text-slate-400">QC Team ✎</span>
+              </span>
+            </button>
+            <button onClick={signOut} className="lg:hidden h-11 w-11 rounded-full bg-white flex items-center justify-center text-red-500 shadow-sm" title="Sign Out">
+              <Icon name="logout" className="h-5 w-5" />
+            </button>
+          </div>
+
+          {/* Push banners */}
+          {showPushBanner && (
+            <div className="mb-5 rounded-3xl bg-white p-4 flex items-center gap-3">
+              <div className="h-11 w-11 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0"><Icon name="bell" className="h-5 w-5" /></div>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-bold text-slate-800">Turn on QC alerts</p>
+                <p className="text-[12px] text-slate-500">Get notified the moment Billing verifies a bill — even when the app is closed.</p>
+              </div>
+              <button onClick={onEnablePush} disabled={pushBusy}
+                className="shrink-0 rounded-2xl bg-indigo-600 text-white text-sm font-bold px-4 py-2.5 active:bg-indigo-700 disabled:bg-indigo-300">
+                {pushBusy ? '…' : 'Enable'}
+              </button>
+            </div>
+          )}
+          {push.supported && push.permission === 'denied' && (
+            <div className="mb-5 rounded-3xl bg-amber-50 border border-amber-200 p-4">
+              <p className="text-[12px] text-amber-800">
+                Notifications are blocked for this site. To receive QC alerts, enable notifications for this app in your browser settings.
+              </p>
+            </div>
+          )}
+
+          {/* Stat cards (tap to open that list) */}
+          <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 lg:gap-4 mb-5">
+            <StatCard val="qc_pending" label="Pending" hint="Waiting for QC" value={counts.pending} active={tab === 'qc_pending'} onClick={() => setTab('qc_pending')} hero />
+            <StatCard val="in_progress" label="In Progress" hint="Being checked" value={counts.inProgress} active={tab === 'in_progress'} onClick={() => setTab('in_progress')} tone="blue" />
+            <StatCard val="qc_verified" label="Verified Today" hint="Ready for delivery" value={counts.verifiedToday} active={tab === 'qc_verified'} onClick={() => setTab('qc_verified')} tone="green" />
+            <StatCard val="qc_returned" label="Returned" hint="Sent back" value={counts.returned} active={tab === 'qc_returned'} onClick={() => setTab('qc_returned')} tone="red" />
+          </div>
+
+          {/* List panel */}
+          <section className="rounded-3xl bg-white p-4 lg:p-6">
+            <div className="flex flex-wrap items-center gap-3 mb-4">
+              <div className="min-w-0 flex-1 basis-full sm:basis-auto">
+                <h2 className="text-lg font-bold text-slate-900">{TAB_NAMES[tab]} bills</h2>
+                <p className="text-[12px] text-slate-400">
+                  {qcDate ? `Showing ${qcDate}${tab === 'qc_verified' ? ' (verified)' : ''}` : 'Showing all dates'}
+                  {list ? ` · ${list.length} bill${list.length === 1 ? '' : 's'}` : ''}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                <input
+                  type="date"
+                  value={qcDate}
+                  onChange={(e) => setQcDate(e.target.value)}
+                  className="flex-1 sm:flex-none min-w-0 rounded-2xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-400"
+                />
+                <button
+                  onClick={() => setQcDate(new Date().toISOString().slice(0, 10))}
+                  className="rounded-2xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100">
+                  Today
+                </button>
+                {qcDate && (
+                  <button
+                    onClick={() => setQcDate('')}
+                    className="rounded-2xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-700">
+                    Clear
+                  </button>
+                )}
+              </div>
+              <button onClick={() => setShowFrozen(true)}
+                className="w-full sm:w-auto rounded-2xl bg-sky-50 border border-sky-200 px-4 py-2 text-sm font-bold text-sky-700 hover:bg-sky-100">
+                ❄ Frozen Pick List{frozenRows.length ? ` (${frozenRows.length})` : ''}
+              </button>
+            </div>
+
+            {error && <p className="text-center text-sm text-red-500 py-6">Could not load.</p>}
+            {!list && !error && (<div className="py-10 flex justify-center"><div className="h-7 w-7 rounded-full border-4 border-indigo-100 border-t-indigo-600 animate-spin" /></div>)}
+            {list && list.length === 0 && (
+              <div className="py-12 text-center">
+                <div className="mx-auto h-14 w-14 rounded-2xl bg-slate-50 text-slate-300 flex items-center justify-center mb-3"><TabIcon val={tab} className="h-7 w-7" /></div>
+                <p className="text-sm text-slate-400">Nothing here.</p>
+              </div>
+            )}
+            {list && list.length > 0 && (
+              <div className="grid gap-3 md:grid-cols-2">
+                {list.map((d) => (
+                  <button key={d.id} onClick={() => setOpen(d)}
+                    className="w-full min-w-0 text-left rounded-2xl border border-slate-100 bg-slate-50 p-4 hover:bg-white hover:shadow-md hover:border-indigo-100 transition flex gap-3">
+                    <span className="h-11 w-11 rounded-2xl bg-white text-indigo-600 font-bold flex items-center justify-center shrink-0 shadow-sm">
+                      {(d.shop_name || '?').trim().charAt(0).toUpperCase()}
+                    </span>
+                    <span className="block min-w-0 flex-1">
+                      <span className="flex items-start justify-between gap-2">
+                        <span className="block min-w-0 font-semibold text-slate-800 break-words">{d.shop_name}</span>
+                        <QcBadge status={d.qc_status} />
+                      </span>
+                      <span className="block text-[12px] text-slate-500 truncate mt-0.5">{d.route || 'No route'} · {d.sales_rep_name || ''}</span>
+                      <span className="flex items-center gap-1 text-[11px] text-slate-400 mt-1">
+                        <Icon name="clock" className="h-3.5 w-3.5" /> Billing: {fmtTime(d.created_at)}
+                      </span>
+                      {d.packed_by && <span className="block text-[11px] text-slate-500 mt-0.5">Packed by: <b>{d.packed_by}</b></span>}
+                      {frozenByDelivery[d.id] > 0 && (
+                        <span className="inline-block mt-1.5 text-[11px] font-bold rounded-full bg-sky-100 text-sky-700 px-2.5 py-0.5">
+                          ❄ {frozenByDelivery[d.id]} frozen to add
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        </main>
+      </div>
+
+      {/* ── Bottom navigation (phones/tablets) with centre Refresh button ── */}
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 safe-bottom">
+        <div className="mx-3 mb-3 rounded-3xl bg-white shadow-2xl border border-slate-100 grid grid-cols-5 items-end px-1 pt-2 pb-2">
+          {QC_TABS.slice(0, 2).map(([val]) => (
+            <BottomTab key={val} val={val} active={tab === val} count={countFor(val)} onClick={() => setTab(val)} />
+          ))}
+          <div className="flex justify-center">
+            <button onClick={() => refresh(true)} aria-label="Refresh"
+              className="-mt-9 h-16 w-16 rounded-full bg-indigo-600 text-white shadow-xl border-4 flex items-center justify-center active:bg-indigo-700"
+              style={{ borderColor: QC_BG }}>
+              <Icon name="refresh" className="h-7 w-7" />
+            </button>
+          </div>
+          {QC_TABS.slice(2).map(([val]) => (
+            <BottomTab key={val} val={val} active={tab === val} count={countFor(val)} onClick={() => setTab(val)} />
+          ))}
+        </div>
+      </nav>
+
+      {showFrozen && (
+        <FrozenPickModal rows={frozenRows} printedBy={firstName}
+          onClose={() => setShowFrozen(false)}
+          onReload={async () => { const r = await loadFrozenPickList(); setFrozenRows(r || []); return r || [] }} />
+      )}
 
       {showNamePrompt && (
         <NamePrompt
@@ -263,6 +390,81 @@ export default function QcDashboard() {
   )
 }
 
+// ── v237 QC look: shared pieces (used only inside this file) ────────────────
+const QC_BG = '#EEF0F8'
+const TAB_NAMES = { qc_pending: 'Pending', in_progress: 'In Progress', qc_verified: 'Verified', qc_returned: 'Returned' }
+
+function Icon({ name, className = 'h-5 w-5' }) {
+  const p = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' }
+  const paths = {
+    clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
+    spinner: <><path d="M21 12a9 9 0 1 1-3-6.7" /><path d="M21 4v5h-5" /></>,
+    check: <><circle cx="12" cy="12" r="9" /><path d="m8 12 3 3 5-6" /></>,
+    back: <><path d="M9 14 4 9l5-5" /><path d="M4 9h11a5 5 0 0 1 0 10h-3" /></>,
+    refresh: <><path d="M20 11a8 8 0 0 0-14.9-3.5" /><path d="M4 4v4h4" /><path d="M4 13a8 8 0 0 0 14.9 3.5" /><path d="M20 20v-4h-4" /></>,
+    bell: <><path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8" /><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0" /></>,
+    user: <><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></>,
+    logout: <><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><path d="m16 17 5-5-5-5" /><path d="M21 12H9" /></>,
+    box: <><path d="M21 8 12 3 3 8v8l9 5 9-5z" /><path d="m3 8 9 5 9-5" /><path d="M12 13v8" /></>,
+    chevron: <path d="m15 18-6-6 6-6" />,
+  }
+  return <svg viewBox="0 0 24 24" className={className} {...p}>{paths[name] || null}</svg>
+}
+
+function TabIcon({ val, className }) {
+  const name = val === 'qc_pending' ? 'clock' : val === 'in_progress' ? 'spinner' : val === 'qc_verified' ? 'check' : 'back'
+  return <Icon name={name} className={className} />
+}
+
+function StatCard({ val, label, hint, value, active, onClick, hero = false, tone = 'blue' }) {
+  const tones = {
+    blue: 'bg-blue-50 text-blue-600',
+    green: 'bg-green-50 text-green-600',
+    red: 'bg-red-50 text-red-600'
+  }
+  if (hero) {
+    return (
+      <button onClick={onClick}
+        className={`text-left rounded-3xl p-4 lg:p-5 text-white shadow-lg transition ${active ? 'ring-4 ring-indigo-200' : ''}`}
+        style={{ background: 'linear-gradient(135deg, #4F5BF0 0%, #3B44D6 100%)' }}>
+        <div className="flex items-start justify-between">
+          <span className="h-11 w-11 rounded-2xl bg-white text-indigo-600 flex items-center justify-center"><TabIcon val={val} className="h-5 w-5" /></span>
+          <span className="text-[10px] font-bold rounded-full bg-white text-indigo-700 px-2 py-0.5">{hint}</span>
+        </div>
+        <p className="text-[13px] text-indigo-100 mt-4">{label}</p>
+        <p className="text-3xl font-bold leading-tight">{Number(value || 0).toLocaleString('en-IN')}</p>
+      </button>
+    )
+  }
+  return (
+    <button onClick={onClick}
+      className={`text-left rounded-3xl bg-white p-4 lg:p-5 transition hover:shadow-md ${active ? 'ring-2 ring-indigo-400' : ''}`}>
+      <div className="flex items-start justify-between">
+        <span className={`h-11 w-11 rounded-2xl flex items-center justify-center ${tones[tone]}`}><TabIcon val={val} className="h-5 w-5" /></span>
+        <span className={`text-[10px] font-bold rounded-full px-2 py-0.5 ${tones[tone]}`}>{hint}</span>
+      </div>
+      <p className="text-[13px] text-slate-500 mt-4">{label}</p>
+      <p className="text-3xl font-bold text-slate-900 leading-tight">{Number(value || 0).toLocaleString('en-IN')}</p>
+    </button>
+  )
+}
+
+function BottomTab({ val, active, count, onClick }) {
+  return (
+    <button onClick={onClick} className={`flex flex-col items-center gap-0.5 py-1 ${active ? 'text-indigo-600' : 'text-slate-400'}`}>
+      <span className="relative">
+        <TabIcon val={val} className="h-6 w-6" />
+        {count > 0 && (
+          <span style={{ minWidth: 18, height: 18, fontSize: 9 }} className={`absolute -top-1.5 -right-3 px-1 rounded-full font-bold flex items-center justify-center ${active ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-600'}`}>
+            {count > 999 ? '999+' : count}
+          </span>
+        )}
+      </span>
+      <span className="text-[10px] font-semibold">{TAB_NAMES[val]}</span>
+    </button>
+  )
+}
+
 function NamePrompt({ current, mandatory, onClose, onSaved }) {
   const [name, setName] = useState(current || '')
   const [busy, setBusy] = useState(false)
@@ -274,7 +476,7 @@ function NamePrompt({ current, mandatory, onClose, onSaved }) {
   }
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
-      <div className="bg-white w-full max-w-sm rounded-2xl p-5">
+      <div className="bg-white w-full max-w-sm rounded-3xl p-6">
         <h3 className="font-bold text-slate-800 text-lg mb-1">{mandatory ? 'Welcome! What\u2019s your name?' : 'Edit your name'}</h3>
         <p className="text-sm text-slate-500 mb-3">
           {mandatory
@@ -283,12 +485,12 @@ function NamePrompt({ current, mandatory, onClose, onSaved }) {
         </p>
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Your name" autoFocus
           onKeyDown={(e) => e.key === 'Enter' && save()}
-          className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-brand-500 mb-4" />
+          className="w-full rounded-2xl bg-slate-50 border border-slate-200 px-3 py-3 text-sm outline-none focus:border-indigo-400 mb-4" />
         <div className="flex gap-2">
           {!mandatory && (
-            <button onClick={onClose} className="flex-1 rounded-xl border border-slate-200 py-2.5 font-semibold text-slate-600">Cancel</button>
+            <button onClick={onClose} className="flex-1 rounded-2xl border border-slate-200 py-3 font-semibold text-slate-600">Cancel</button>
           )}
-          <button onClick={save} disabled={busy} className="flex-1 rounded-xl bg-brand-600 text-white py-2.5 font-bold disabled:bg-slate-300">
+          <button onClick={save} disabled={busy} className="flex-1 rounded-2xl bg-indigo-600 text-white py-3 font-bold disabled:bg-slate-300">
             {busy ? 'Saving…' : 'Save'}
           </button>
         </div>
@@ -297,24 +499,20 @@ function NamePrompt({ current, mandatory, onClose, onSaved }) {
   )
 }
 
-function Stat({ label, value, color }) {
-  return (
-    <div className="rounded-2xl bg-white shadow-card border border-slate-100 p-3 text-center">
-      <p className={`text-xl font-bold ${color}`}>{value}</p>
-      <p className="text-[10px] text-slate-500 mt-0.5">{label}</p>
-    </div>
-  )
-}
-
 function QcBadge({ status }) {
   const map = {
-    qc_pending: ['🟡 Pending', 'bg-amber-50 text-amber-700'],
-    in_progress: ['🔵 In Progress', 'bg-blue-50 text-blue-700'],
-    qc_verified: ['🟢 Verified', 'bg-green-50 text-green-700'],
-    qc_returned: ['🔴 Returned', 'bg-red-50 text-red-700']
+    qc_pending: ['Pending', 'bg-amber-50 text-amber-700', 'bg-amber-400'],
+    in_progress: ['In Progress', 'bg-blue-50 text-blue-700', 'bg-blue-500'],
+    qc_verified: ['Verified', 'bg-green-50 text-green-700', 'bg-green-500'],
+    qc_returned: ['Returned', 'bg-red-50 text-red-700', 'bg-red-500']
   }
-  const [text, cls] = map[status] || ['', '']
-  return <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${cls}`}>{text}</span>
+  const [text, cls, dot] = map[status] || ['', '', '']
+  if (!text) return null
+  return (
+    <span className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full shrink-0 ${cls}`}>
+      <span className={`h-1.5 w-1.5 rounded-full ${dot}`} />{text}
+    </span>
+  )
 }
 
 function fmtTime(iso) {
@@ -357,6 +555,23 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
   }
 
   const verifyProduct = (item) => patchItem(item, { qc_state: 'verified', qc_error_type: null })
+
+  // v238: Frozen = kept in cold storage; the product stays "to add" (and the
+  // bill In Progress) until QC verifies it has been added.
+  const toggleFrozen = async (item, frozen) => {
+    const before = !!item.qc_frozen
+    setItems((cur) => cur.map((x) => x.id === item.id ? { ...x, qc_frozen: frozen } : x))
+    try {
+      await setQcItemFrozen(item.id, frozen)
+      await markQcInProgress(delivery)
+    } catch (e) {
+      setItems((cur) => cur.map((x) => x.id === item.id ? { ...x, qc_frozen: before } : x))
+      alert(e?.message === 'FROZEN_NOT_INSTALLED'
+        ? 'Frozen marking is not switched on yet. Ask Admin to run sql/79_qc_frozen_items.sql in Supabase.'
+        : 'Could not save. Try again.')
+    }
+  }
+  const frozenLeft = (items || []).filter((i) => i.qc_frozen && i.qc_state !== 'verified' && i.qc_state !== 'error').length
   const unverifyProduct = (item) => patchItem(item, { qc_state: 'pending' })
 
   const doVerify = async () => {
@@ -366,114 +581,159 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
     catch (e) { console.error(e); alert('Could not verify. Try again.'); setBusy(false) }
   }
 
+  const statusNow = isVerified ? 'qc_verified' : (processed > 0 ? 'in_progress' : 'qc_pending')
+  const remaining = total - processed
+
   return (
-    <div className="min-h-screen bg-slate-50 pb-10">
-      <header className="sticky top-0 z-20 bg-white border-b border-slate-200">
-        <div className="mx-auto max-w-2xl px-3 sm:px-6 py-2.5 flex items-center gap-2">
-          <button onClick={onBack} className="h-10 w-10 rounded-full flex items-center justify-center text-slate-600 hover:bg-slate-100 text-xl">‹</button>
+    <div className="min-h-screen pb-36 lg:pb-10" style={{ background: QC_BG }}>
+      <div className="mx-auto max-w-5xl px-4 pt-4 lg:px-6 lg:pt-6">
+        {/* Top bar */}
+        <div className="flex items-center gap-3 mb-5">
+          <button onClick={onBack} aria-label="Back" className="h-11 w-11 rounded-full bg-white flex items-center justify-center text-slate-600 shadow-sm hover:bg-slate-50">
+            <Icon name="chevron" className="h-5 w-5" />
+          </button>
           <div className="min-w-0 flex-1">
-            <h1 className="text-base font-bold text-slate-800 truncate">{delivery.shop_name}</h1>
-            <p className="text-[11px] text-slate-400 truncate">{delivery.route || 'No route'} · {delivery.sales_rep_name || ''}</p>
+            <h1 className="text-lg lg:text-2xl font-bold text-slate-900 truncate">{delivery.shop_name}</h1>
+            <p className="text-[12px] text-slate-400 truncate">{delivery.route || 'No route'} · {delivery.sales_rep_name || ''}</p>
           </div>
-          <QcBadge status={isVerified ? 'qc_verified' : (processed > 0 ? 'in_progress' : 'qc_pending')} />
-        </div>
-        {/* Progress bar */}
-        {total > 0 && (
-          <div className="mx-auto max-w-2xl px-3 sm:px-6 pb-2">
-            <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
-              <span>Verified Products: {processed} / {total}</span>
-              <span className="font-semibold">{pct}% Completed</span>
-            </div>
-            <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
-              <div className="h-full bg-brand-500 transition-all" style={{ width: `${pct}%` }} />
-            </div>
-          </div>
-        )}
-      </header>
-
-      <main className="mx-auto max-w-2xl px-3 sm:px-6 pt-4">
-        {/* Packed By */}
-        <div className="rounded-2xl bg-white shadow-card border border-slate-100 p-3 mb-3">
-          <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wide mb-1.5">Packed By *</label>
-          <select value={packedBy} onChange={(e) => setPackedBy(e.target.value)} disabled={isVerified}
-            className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-brand-500 bg-white">
-            <option value="">Select packing staff…</option>
-            {PACKING_STAFF.map((s) => <option key={s} value={s}>{s}</option>)}
-          </select>
+          <QcBadge status={statusNow} />
         </div>
 
-        <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-2">Products</p>
-        {error && <p className="text-center text-sm text-red-500 py-4">Could not load items.</p>}
-        {!items && !error && (<div className="py-8 flex justify-center"><div className="h-6 w-6 rounded-full border-4 border-brand-100 border-t-brand-600 animate-spin" /></div>)}
-        {items && (
-          <div className="space-y-2 mb-4">
-            {items.map((it) => (
-              <div key={it.id} className={`rounded-xl bg-white border p-3 ${it.qc_state === 'verified' ? 'border-green-200' : it.qc_state === 'error' ? 'border-amber-200' : 'border-slate-100'}`}>
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-800">{it.product_name}</p>
-                    <div className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-brand-50 border border-brand-200 px-2.5 py-1">
-                      <span className="text-[10px] font-semibold text-brand-600 uppercase">Qty</span>
-                      <span className="text-base font-extrabold text-brand-800">{it.ordered_qty}</span>
-                      <span className="text-xs font-semibold text-brand-600">{it.unit}</span>
-                    </div>
-                    {it.qc_state === 'error' && (
-                      <p className="text-[11px] text-amber-600 mt-0.5">⚠ {it.qc_error_type}{it.qc_remarks ? ` — ${it.qc_remarks}` : ''}</p>
-                    )}
-                  </div>
-                  <StateChip state={it.qc_state} />
+        {/* Phones: progress → products → packed by / checklist.
+            Desktop: progress + checklist on the left, products on the right. */}
+        <div className="grid gap-4 lg:grid-cols-3 lg:gap-6">
+          <div className="lg:col-span-1">
+            {total > 0 && (
+              <div className="rounded-3xl p-5 text-white shadow-lg" style={{ background: 'linear-gradient(135deg, #4F5BF0 0%, #3B44D6 100%)' }}>
+                <div className="flex items-center justify-between">
+                  <span className="h-11 w-11 rounded-2xl bg-white text-indigo-600 flex items-center justify-center"><Icon name="box" className="h-5 w-5" /></span>
+                  <span className="text-[11px] font-bold rounded-full bg-white text-indigo-700 px-2.5 py-0.5">{pct}% done</span>
                 </div>
-                {!isVerified && (
-                  <div className="flex gap-2 mt-2.5">
-                    {it.qc_state === 'verified' ? (
-                      <button onClick={() => unverifyProduct(it)}
-                        className="text-xs font-semibold text-slate-500 border border-slate-200 rounded-lg px-2.5 py-1 hover:bg-slate-50">Undo</button>
-                    ) : (
-                      <button onClick={() => verifyProduct(it)}
-                        className="text-xs font-semibold text-green-700 border border-green-200 rounded-lg px-2.5 py-1 hover:bg-green-50">✓ Verify</button>
-                    )}
-                    <button onClick={() => setErrorModal(it)}
-                      className="text-xs font-semibold text-amber-700 border border-amber-200 rounded-lg px-2.5 py-1 hover:bg-amber-50">⚠ Report Error</button>
-                  </div>
-                )}
+                <p className="text-[13px] text-indigo-100 mt-4">Products checked</p>
+                <p className="text-3xl font-bold leading-tight">{processed} <span className="text-lg text-indigo-200">/ {total}</span></p>
+                <div className="h-2 rounded-full bg-indigo-400 overflow-hidden mt-3">
+                  <div className="h-full bg-white transition-all" style={{ width: `${pct}%` }} />
+                </div>
               </div>
-            ))}
-          </div>
-        )}
+            )}
 
-        {/* Checklist + verify */}
-        {!isVerified && (
-          <>
-            <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-2">QC Checklist</p>
-            <div className="rounded-2xl bg-white shadow-card border border-slate-100 p-2 mb-4">
-              {CHECKLIST.map((c) => (
-                <label key={c.key} className="flex items-center gap-3 px-2 py-2.5 cursor-pointer">
-                  <input type="checkbox" checked={!!checks[c.key]}
-                    onChange={(e) => setChecks((cur) => ({ ...cur, [c.key]: e.target.checked }))}
-                    className="h-5 w-5 accent-brand-600" />
-                  <span className="text-sm text-slate-700">{c.label}</span>
-                  {REQUIRED.includes(c.key) && <span className="text-[10px] text-red-400 ml-auto">required</span>}
-                </label>
-              ))}
+          </div>
+
+          <section className="lg:col-span-2 lg:row-span-2 lg:self-start rounded-3xl bg-white p-4 lg:p-5">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-lg font-bold text-slate-900">Products</h2>
+              {total > 0 && <span className="text-[12px] text-slate-400">{remaining > 0 ? `${remaining} left` : 'All checked'}</span>}
+            </div>
+            {error && <p className="text-center text-sm text-red-500 py-4">Could not load items.</p>}
+            {!items && !error && (<div className="py-8 flex justify-center"><div className="h-6 w-6 rounded-full border-4 border-indigo-100 border-t-indigo-600 animate-spin" /></div>)}
+            {items && (
+              <div className="space-y-3">
+                {items.map((it) => {
+                  const frozenWaiting = it.qc_frozen && it.qc_state !== 'verified' && it.qc_state !== 'error'
+                  const cardCls = it.qc_state === 'verified' ? 'border-green-200 bg-green-50'
+                    : it.qc_state === 'error' ? 'border-amber-200 bg-amber-50'
+                    : frozenWaiting ? 'border-sky-200 bg-sky-50' : 'border-slate-100 bg-slate-50'
+                  return (
+                  <div key={it.id} className={`rounded-2xl border p-4 ${cardCls}`}>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-800">{it.product_name}</p>
+                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5 rounded-xl bg-white border border-indigo-100 px-3 py-1.5">
+                            <span className="text-[10px] font-semibold text-indigo-500 uppercase">Qty</span>
+                            <span className="text-base font-extrabold text-indigo-800">{it.ordered_qty}</span>
+                            <span className="text-xs font-semibold text-indigo-500">{it.unit}</span>
+                          </span>
+                          {it.qc_frozen && <span className="text-[11px] font-bold rounded-full bg-sky-100 text-sky-700 px-2.5 py-1">❄ Frozen</span>}
+                        </div>
+                        {frozenWaiting && (
+                          <p className="text-[12px] text-sky-800 mt-1.5">On the Frozen Pick List. Add it from cold storage, then tap Verify.</p>
+                        )}
+                        {it.qc_state === 'error' && (
+                          <p className="text-[12px] text-amber-700 mt-1.5">⚠ {it.qc_error_type}{it.qc_remarks ? ` — ${it.qc_remarks}` : ''}</p>
+                        )}
+                      </div>
+                      <StateChip state={frozenWaiting ? 'frozen' : it.qc_state} />
+                    </div>
+                    {!isVerified && (
+                      <div className="flex flex-wrap gap-2 mt-3">
+                        {it.qc_state === 'verified' ? (
+                          <button onClick={() => unverifyProduct(it)}
+                            className="flex-1 sm:flex-none text-xs font-bold text-slate-600 bg-white border border-slate-200 rounded-xl px-4 py-2 hover:bg-slate-50">Undo</button>
+                        ) : (
+                          <button onClick={() => verifyProduct(it)}
+                            className="flex-1 sm:flex-none text-xs font-bold text-white bg-green-600 rounded-xl px-4 py-2 hover:bg-green-700">{frozenWaiting ? '✓ Added — Verify' : '✓ Verify'}</button>
+                        )}
+                        <button onClick={() => setErrorModal(it)}
+                          className="flex-1 sm:flex-none text-xs font-bold text-amber-700 bg-white border border-amber-200 rounded-xl px-4 py-2 hover:bg-amber-50">⚠ Report Error</button>
+                        {it.qc_state !== 'verified' && it.qc_state !== 'error' && (
+                          it.qc_frozen ? (
+                            <button onClick={() => toggleFrozen(it, false)}
+                              className="flex-1 sm:flex-none text-xs font-bold text-sky-700 bg-white border border-sky-200 rounded-xl px-4 py-2 hover:bg-sky-50">Not frozen</button>
+                          ) : (
+                            <button onClick={() => toggleFrozen(it, true)}
+                              className="flex-1 sm:flex-none text-xs font-bold text-sky-700 bg-white border border-sky-200 rounded-xl px-4 py-2 hover:bg-sky-50">❄ Frozen</button>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+
+          <div className="lg:col-span-1 space-y-4">
+            <div className="rounded-3xl bg-white p-4">
+              <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">Packed By *</label>
+              <select value={packedBy} onChange={(e) => setPackedBy(e.target.value)} disabled={isVerified}
+                className="w-full rounded-2xl bg-slate-50 border border-slate-200 px-3 py-3 text-sm outline-none focus:border-indigo-400">
+                <option value="">Select packing staff…</option>
+                {PACKING_STAFF.map((s) => <option key={s} value={s}>{s}</option>)}
+              </select>
             </div>
 
-            <button onClick={doVerify} disabled={!canVerify || busy}
-              className="w-full rounded-2xl bg-brand-600 text-white py-3.5 font-bold hover:bg-brand-700 disabled:bg-slate-300">
-              {busy ? 'Verifying…' : '✓ QC Verify — Ready for Delivery'}
-            </button>
-            {!canVerify && !busy && (
-              <p className="text-center text-[11px] text-slate-400 mt-2">
-                {!allProcessed ? `${total - processed} product(s) still pending` : !packedBy ? 'Select who packed this order' : 'Complete all required checks'} to verify.
-              </p>
+            {!isVerified && (
+              <div className="rounded-3xl bg-white p-4">
+                <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">QC Checklist</p>
+                {CHECKLIST.map((c) => (
+                  <label key={c.key} className="flex items-center gap-3 py-2.5 cursor-pointer border-b border-slate-50 last:border-0">
+                    <input type="checkbox" checked={!!checks[c.key]}
+                      onChange={(e) => setChecks((cur) => ({ ...cur, [c.key]: e.target.checked }))}
+                      className="h-5 w-5 accent-indigo-600" />
+                    <span className="text-sm text-slate-700">{c.label}</span>
+                    {REQUIRED.includes(c.key) && <span className="text-[10px] font-semibold text-red-400 ml-auto">required</span>}
+                  </label>
+                ))}
+              </div>
             )}
-          </>
-        )}
-        {isVerified && (
-          <div className="rounded-2xl bg-green-50 border border-green-200 text-green-700 py-3 font-bold text-center">
-            ✓ QC Verified — Ready for Delivery{delivery.packed_by ? ` · Packed by ${delivery.packed_by}` : ''}
+
+            {/* Verify (desktop: in the column; phones: fixed at the bottom) */}
+            {!isVerified && (
+              <div className="hidden lg:block">
+                <VerifyButton onClick={doVerify} disabled={!canVerify || busy} busy={busy} />
+                {!canVerify && !busy && <VerifyHint allProcessed={allProcessed} remaining={remaining} frozenLeft={frozenLeft} packedBy={packedBy} />}
+              </div>
+            )}
+            {isVerified && (
+              <div className="rounded-3xl bg-green-50 border border-green-200 text-green-700 p-4 font-bold text-center">
+                ✓ QC Verified — Ready for Delivery{delivery.packed_by ? ` · Packed by ${delivery.packed_by}` : ''}
+              </div>
+            )}
           </div>
-        )}
-      </main>
+        </div>
+      </div>
+
+      {/* Phones: verify button fixed at the bottom */}
+      {!isVerified && (
+        <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 safe-bottom">
+          <div className="mx-3 mb-3 rounded-3xl bg-white shadow-2xl border border-slate-100 p-3">
+            <VerifyButton onClick={doVerify} disabled={!canVerify || busy} busy={busy} />
+            {!canVerify && !busy && <VerifyHint allProcessed={allProcessed} remaining={remaining} frozenLeft={frozenLeft} packedBy={packedBy} />}
+          </div>
+        </div>
+      )}
 
       {errorModal && (
         <ErrorModal item={errorModal} onClose={() => setErrorModal(null)}
@@ -486,10 +746,35 @@ function QcDetail({ delivery, qcUser, onBack, onDone }) {
   )
 }
 
+function VerifyButton({ onClick, disabled, busy }) {
+  return (
+    <button onClick={onClick} disabled={disabled}
+      className="w-full rounded-2xl bg-indigo-600 text-white py-3.5 font-bold shadow-lg hover:bg-indigo-700 disabled:bg-slate-300 disabled:shadow-none">
+      {busy ? 'Verifying…' : '✓ QC Verify — Ready for Delivery'}
+    </button>
+  )
+}
+
+function VerifyHint({ allProcessed, remaining, frozenLeft = 0, packedBy }) {
+  if (!allProcessed && frozenLeft > 0 && frozenLeft === remaining) {
+    return (
+      <p className="text-center text-[11px] text-sky-700 mt-2">
+        ❄ {frozenLeft} frozen product{frozenLeft === 1 ? '' : 's'} to add from cold storage, then tap Verify on {frozenLeft === 1 ? 'it' : 'each'}.
+      </p>
+    )
+  }
+  return (
+    <p className="text-center text-[11px] text-slate-400 mt-2">
+      {!allProcessed ? `${remaining} product(s) still pending${frozenLeft ? ` (❄ ${frozenLeft} frozen)` : ''}` : !packedBy ? 'Select who packed this order' : 'Complete all required checks'} to verify.
+    </p>
+  )
+}
+
 function StateChip({ state }) {
-  if (state === 'verified') return <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-green-50 text-green-700 shrink-0">✓ Verified</span>
-  if (state === 'error') return <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 shrink-0">⚠ Error</span>
-  return <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 shrink-0">⏳ Pending</span>
+  if (state === 'verified') return <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-white text-green-700 border border-green-200 shrink-0">✓ Verified</span>
+  if (state === 'error') return <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-white text-amber-700 border border-amber-200 shrink-0">⚠ Error</span>
+  if (state === 'frozen') return <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-white text-sky-700 border border-sky-200 shrink-0">❄ To add</span>
+  return <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-white text-slate-500 border border-slate-200 shrink-0">⏳ Pending</span>
 }
 
 function ErrorModal({ item, onClose, onSave }) {
@@ -504,24 +789,120 @@ function ErrorModal({ item, onClose, onSave }) {
   }
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 p-0 sm:p-4" onClick={onClose}>
-      <div className="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl p-4 max-h-[85vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+      <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-5 max-h-[85vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
         <h3 className="font-bold text-slate-800 mb-1">Report Error</h3>
         <p className="text-sm text-slate-500 mb-3">{item.product_name}</p>
         <label className="block text-xs font-semibold text-slate-400 mb-1">Error Type</label>
         <select value={errType} onChange={(e) => setErrType(e.target.value)}
-          className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-brand-500 bg-white mb-3">
+          className="w-full rounded-2xl bg-slate-50 border border-slate-200 px-3 py-3 text-sm outline-none focus:border-indigo-400 mb-3">
           <option value="">Select…</option>
           {QC_ERROR_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
         </select>
         <label className="block text-xs font-semibold text-slate-400 mb-1">Remarks</label>
         <textarea value={remarks} onChange={(e) => setRemarks(e.target.value)} rows={3}
-          className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-brand-500 mb-4" placeholder="Optional details…" />
+          className="w-full rounded-2xl bg-slate-50 border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-indigo-400 mb-4" placeholder="Optional details…" />
         <div className="flex gap-2">
-          <button onClick={onClose} className="flex-1 rounded-xl border border-slate-200 py-2.5 font-semibold text-slate-600">Cancel</button>
-          <button onClick={save} disabled={busy} className="flex-1 rounded-xl bg-amber-500 text-white py-2.5 font-bold disabled:bg-slate-300">
+          <button onClick={onClose} className="flex-1 rounded-2xl border border-slate-200 py-3 font-semibold text-slate-600">Cancel</button>
+          <button onClick={save} disabled={busy} className="flex-1 rounded-2xl bg-amber-500 text-white py-3 font-bold disabled:bg-slate-300">
             {busy ? 'Saving…' : 'Save Error'}
           </button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+// ── v238: Frozen Pick List (choose routes → Download PDF / Print) ───────────
+function FrozenPickModal({ rows: initialRows, printedBy, onClose, onReload }) {
+  const [rows, setRows] = useState(initialRows || [])
+  const [loading, setLoading] = useState(false)
+  const routeCounts = useMemo(() => {
+    const m = new Map()
+    for (const r of rows) m.set(r.route, (m.get(r.route) || 0) + 1)
+    return Array.from(m.entries()).sort((a, b) => a[0].localeCompare(b[0]))
+  }, [rows])
+  const [picked, setPicked] = useState(() => new Set())   // empty = all routes
+  useEffect(() => {
+    let live = true
+    setLoading(true)
+    onReload().then((r) => { if (live) setRows(r) }).catch(() => {}).finally(() => { if (live) setLoading(false) })
+    return () => { live = false }
+    // eslint-disable-next-line
+  }, [])
+
+  const chosen = filterByRoutes(rows, Array.from(picked))
+  const totals = frozenTotals(chosen)
+  const routesLabel = picked.size === 0 ? 'All routes' : Array.from(picked).join(', ')
+  const toggle = (route) => setPicked((cur) => { const n = new Set(cur); n.has(route) ? n.delete(route) : n.add(route); return n })
+
+  const makeDoc = () => buildFrozenPickListPdf(chosen, { routesLabel, printedBy })
+  const download = () => { try { makeDoc().save(frozenPickListFileName()) } catch (e) { console.error(e); alert('Could not create the PDF.') } }
+  const print = () => {
+    try {
+      const doc = makeDoc(); doc.autoPrint()
+      const url = doc.output('bloburl')
+      const w = window.open(url, '_blank')
+      if (!w) doc.save(frozenPickListFileName())   // pop-up blocked → download instead
+    } catch (e) { console.error(e); alert('Could not print the PDF.') }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 p-0 sm:p-4" onClick={onClose}>
+      <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl p-5 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-start gap-3 mb-4">
+          <div className="h-11 w-11 rounded-2xl bg-sky-100 text-sky-700 flex items-center justify-center text-xl shrink-0">❄</div>
+          <div className="min-w-0 flex-1">
+            <h3 className="font-bold text-slate-900 text-lg leading-tight">Frozen Pick List</h3>
+            <p className="text-[12px] text-slate-500">Frozen products still to add, on bills that are not QC verified yet.</p>
+          </div>
+          <button onClick={onClose} aria-label="Close" className="h-9 w-9 rounded-full hover:bg-slate-100 text-slate-500 text-lg">✕</button>
+        </div>
+
+        {loading && rows.length === 0 && (<div className="py-8 flex justify-center"><div className="h-6 w-6 rounded-full border-4 border-sky-100 border-t-sky-600 animate-spin" /></div>)}
+        {!loading && rows.length === 0 && (
+          <p className="text-center text-sm text-slate-400 py-8">No frozen products waiting. Mark a product ❄ Frozen on a bill to add it here.</p>
+        )}
+
+        {rows.length > 0 && (
+          <>
+            <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">Routes</p>
+            <div className="flex flex-wrap gap-2 mb-4">
+              <button onClick={() => setPicked(new Set())}
+                className={`rounded-2xl px-3 py-2 text-xs font-bold border ${picked.size === 0 ? 'bg-sky-600 text-white border-sky-600' : 'bg-white text-slate-600 border-slate-200'}`}>
+                All routes ({rows.length})
+              </button>
+              {routeCounts.map(([route, n]) => (
+                <button key={route} onClick={() => toggle(route)}
+                  className={`rounded-2xl px-3 py-2 text-xs font-bold border ${picked.has(route) ? 'bg-sky-600 text-white border-sky-600' : 'bg-white text-slate-600 border-slate-200'}`}>
+                  {route} ({n})
+                </button>
+              ))}
+            </div>
+
+            <div className="rounded-2xl bg-slate-50 border border-slate-100 p-3 mb-4">
+              <p className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">Totals to pick</p>
+              {totals.length === 0 && <p className="text-sm text-slate-400">Nothing on the chosen routes.</p>}
+              <div className="space-y-1.5">
+                {totals.map((t) => (
+                  <div key={t.product + t.unit} className="flex items-start justify-between gap-3 text-sm">
+                    <span className="text-slate-700 min-w-0">{t.product}</span>
+                    <span className="font-bold text-slate-900 shrink-0">{t.qty} {t.unit} <span className="text-[11px] font-normal text-slate-400">· {t.shops} shop{t.shops === 1 ? '' : 's'}</span></span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex gap-2">
+              <button onClick={download} disabled={chosen.length === 0}
+                className="flex-1 rounded-2xl border border-sky-200 bg-white py-3 font-bold text-sky-700 disabled:opacity-40">⬇ Download PDF</button>
+              <button onClick={print} disabled={chosen.length === 0}
+                className="flex-1 rounded-2xl bg-sky-600 py-3 font-bold text-white disabled:bg-slate-300">🖨 Print</button>
+            </div>
+            <p className="text-center text-[11px] text-slate-400 mt-3">
+              After adding, open each bill under In Progress, tap “Added — Verify” on the frozen product, then QC Verify the bill.
+            </p>
+          </>
+        )}
       </div>
     </div>
   )

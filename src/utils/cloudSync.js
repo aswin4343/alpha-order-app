@@ -3583,11 +3583,21 @@ export async function loadQcItemsWithState(delivery) {
 
   // Read existing delivery_items for this delivery.
   const readItems = async () => {
-    const { data, error } = await supabase
+    const base = 'id, delivery_id, product_name, ordered_qty, unit, qc_state, qc_error_type, qc_remarks, qc_packed_by'
+    // v238: qc_frozen (sql/79). If that migration hasn't run yet, read without
+    // it so QC keeps working exactly as before.
+    let { data, error } = await supabase
       .from('delivery_items')
-      .select('id, delivery_id, product_name, ordered_qty, unit, qc_state, qc_error_type, qc_remarks, qc_packed_by')
+      .select(base + ', qc_frozen')
       .in('delivery_id', ids)
       .order('product_name', { ascending: true })
+    if (error && (error.code === '42703' || /qc_frozen/.test(error.message || ''))) {
+      ;({ data, error } = await supabase
+        .from('delivery_items')
+        .select(base)
+        .in('delivery_id', ids)
+        .order('product_name', { ascending: true }))
+    }
     if (error) throw error
     return data || []
   }
@@ -3635,6 +3645,74 @@ export async function saveQcItemState(itemId, patch) {
   const row = { ...patch, qc_checked_at: new Date().toISOString() }
   const { error } = await supabase.from('delivery_items').update(row).eq('id', itemId)
   if (error) throw error
+}
+
+// ===========================================================================
+// v238 — QC FROZEN PRODUCTS
+// A product marked Frozen (qc_frozen) stays "to be added" until QC verifies it,
+// so its bill stays In Progress. The Frozen Pick List = every frozen product
+// not yet verified / reported, on bills QC hasn't finished.
+// ===========================================================================
+
+/** Is the qc_frozen column (sql/79) missing? */
+function isMissingFrozenColumn(error) {
+  return !!error && (error.code === '42703' || error.code === 'PGRST204' || /qc_frozen/.test(error.message || ''))
+}
+
+/** Mark / unmark one QC product as Frozen. Throws a clear message if sql/79 is missing. */
+export async function setQcItemFrozen(itemId, frozen) {
+  const { error } = await supabase
+    .from('delivery_items')
+    .update({ qc_frozen: !!frozen, qc_checked_at: new Date().toISOString() })
+    .eq('id', itemId)
+  if (isMissingFrozenColumn(error)) throw new Error('FROZEN_NOT_INSTALLED')
+  if (error) throw error
+}
+
+/**
+ * Pending frozen products across all open QC bills.
+ * Returns [{ itemId, deliveryId, shop, route, rep, product, qty, unit, billedAt }]
+ * ([] if sql/79 has not been run).
+ */
+export async function loadFrozenPickList() {
+  const { data: items, error } = await supabase
+    .from('delivery_items')
+    .select('id, delivery_id, product_name, ordered_qty, unit, qc_state')
+    .eq('qc_frozen', true)
+    .or('qc_state.is.null,qc_state.eq.pending')   // only products not yet verified / reported
+    .limit(5000)
+  if (isMissingFrozenColumn(error)) return []
+  if (error) throw error
+  const pending = (items || []).filter((i) => i.qc_state !== 'verified' && i.qc_state !== 'error')
+  if (!pending.length) return []
+
+  const ids = Array.from(new Set(pending.map((i) => i.delivery_id)))
+  const deliveries = new Map()
+  for (let k = 0; k < ids.length; k += 200) {
+    // eslint-disable-next-line no-await-in-loop
+    const { data: ds, error: dErr } = await supabase
+      .from('deliveries')
+      .select('id, shop_name, route, sales_rep_name, status, qc_status, created_at')
+      .in('id', ids.slice(k, k + 200))
+    if (dErr) throw dErr
+    for (const d of ds || []) deliveries.set(d.id, d)
+  }
+
+  return pending
+    .map((i) => ({ i, d: deliveries.get(i.delivery_id) }))
+    .filter(({ d }) => d && d.status !== 'cancelled' && d.qc_status !== 'qc_verified' && d.qc_status !== 'qc_returned')
+    .map(({ i, d }) => ({
+      itemId: i.id,
+      deliveryId: d.id,
+      shop: d.shop_name || '',
+      route: d.route || 'No route',
+      rep: d.sales_rep_name || '',
+      product: i.product_name || '',
+      qty: Number(i.ordered_qty) || 0,
+      unit: i.unit || 'Piece',
+      billedAt: d.created_at || null
+    }))
+    .sort((a, b) => a.route.localeCompare(b.route) || a.shop.localeCompare(b.shop) || a.product.localeCompare(b.product))
 }
 
 /** Mark the delivery(ies) as in-progress (called when QC first touches an item). */
