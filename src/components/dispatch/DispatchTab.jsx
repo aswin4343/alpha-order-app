@@ -12,6 +12,7 @@ import {
   TRIP_STATUS, PLANNING, listVehicles, listVehicleSlots, saveVehicle, listTrips, createTrip, updateTrip,
   loadTrip, loadTripCandidates, addTripStop, removeTripStop, setTripSequence, cancelTrip, tripErrorText
 } from '../../utils/dispatchApi.js'
+import TruckLoader from './TruckLoader.jsx'
 
 const INPUT = 'w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-brand-500 disabled:bg-slate-50 disabled:text-slate-400'
 const todayIso = () => {
@@ -194,6 +195,11 @@ function TripBuilder({ tripId, onBack }) {
     <div>
       <BackBar onBack={onBack} title={vehicle?.name || 'Trip'} right={<Badge status={trip.status} />} />
 
+      <section className="rounded-xl bg-white border border-slate-200 p-3 mb-3">
+        <p className="text-sm font-bold text-slate-800 mb-2">Truck loading</p>
+        <TruckLoader trip={trip} stops={stops} boxes={boxes} slots={slots} busy={busy} run={run} />
+      </section>
+
       <div className="grid gap-3 lg:grid-cols-3">
         {/* Left: trip details + load */}
         <div className="space-y-3">
@@ -238,16 +244,8 @@ function TripBuilder({ tripId, onBack }) {
           </section>
         </div>
 
-        {/* Right: grid preview + shop queue */}
+        {/* Right: shop queue */}
         <div className="lg:col-span-2 space-y-3">
-          <section className="rounded-xl bg-white border border-slate-200 p-3">
-            <div className="flex items-center justify-between mb-2">
-              <p className="text-sm font-bold text-slate-800">Cargo slots</p>
-              <p className="text-[11px] text-slate-400">Row A is at the rear door · loading plan comes next</p>
-            </div>
-            <SlotGridPreview slots={slots} />
-          </section>
-
           <section className="rounded-xl bg-white border border-slate-200 p-3">
             <div className="flex flex-wrap items-center gap-2 mb-1">
               <p className="text-sm font-bold text-slate-800 flex-1">Delivery order ({stops.length} shop{stops.length === 1 ? '' : 's'})</p>

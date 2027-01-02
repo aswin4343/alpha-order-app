@@ -214,3 +214,12 @@ export function tripErrorText(e) {
   if (e?.message === 'DISPATCH_NOT_INSTALLED') return 'Truck loading is not switched on yet. Ask Admin to run sql/83_truck_dispatch.sql in Supabase.'
   return (e?.message || 'Could not save. Try again.').replace(/^.*?ERROR:\s*/, '')
 }
+
+// ── Stage 3: slot allocation, loading, confirm ───────────────────────────
+/** Whole plan in one call: [{ box, slot, load }] (slot null = take out). */
+export async function applyTripPlan(tripId, plan) { return rpc('dispatch_apply_plan', { p_dispatch: tripId, p_plan: plan }) }
+/** One box into a slot (null = take out). reason is needed after confirmation. */
+export async function assignTripBox(boxId, slotId, reason = null) { return rpc('dispatch_assign_box', { p_box: boxId, p_slot: slotId || null, p_reason: reason }) }
+export async function markTripBoxLoaded(boxId, loaded) { return rpc('dispatch_mark_loaded', { p_box: boxId, p_loaded: !!loaded }) }
+/** Returns [] when confirmed, else the list of problems (nothing changed). */
+export async function confirmTrip(tripId, lifoOverride = null) { return rpc('dispatch_confirm', { p_dispatch: tripId, p_lifo_override: lifoOverride }) }
