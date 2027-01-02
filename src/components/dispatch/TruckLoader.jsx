@@ -53,6 +53,7 @@ export default function TruckLoader({ trip, stops, boxes, slots, busy, run }) {
   })), [boxes, stopById, slotById])
   const blockedSlots = new Set(lifoIssues.map((i) => i.slot))
   const unplaced = boxes.filter((b) => !b.slot_id).length
+  const qcWaiting = stops.reduce((t, st) => t + (st.qcWaiting || 0), 0)
   const notLoaded = boxes.filter((b) => b.status !== 'loaded' && b.status !== 'unloaded').length
 
   const toggle = (id) => setSelected((cur) => { const n = new Set(cur); n.has(id) ? n.delete(id) : n.add(id); return n })
@@ -205,10 +206,11 @@ export default function TruckLoader({ trip, stops, boxes, slots, busy, run }) {
       <p className="text-[11px] text-slate-400 mt-1">Cab on the left, rear door on the right. Row A is unloaded first, so the first delivery belongs there.</p>
 
       {/* Checks */}
-      <div className="mt-3 grid gap-2 sm:grid-cols-4">
-        <Check ok={unplaced === 0} label={unplaced === 0 ? 'All boxes in slots' : `${unplaced} box(es) not in a slot`} />
-        <Check ok={lifoIssues.length === 0} label={lifoIssues.length === 0 ? 'LIFO order OK' : `${lifoIssues.length} box(es) blocked`} />
-        <Check ok={notLoaded === 0} label={notLoaded === 0 ? 'All boxes loaded' : `${notLoaded} box(es) not loaded`} />
+      <div className="mt-3 grid gap-2 sm:grid-cols-5">
+        <Check ok={qcWaiting === 0 && stops.length > 0} label={!stops.length ? 'No shops yet' : qcWaiting === 0 ? 'QC done' : `${qcWaiting} bill(s) waiting for QC`} />
+        <Check ok={boxes.length > 0 && unplaced === 0} label={!boxes.length ? 'No boxes yet' : unplaced === 0 ? 'All boxes in slots' : `${unplaced} box(es) not in a slot`} />
+        <Check ok={boxes.length > 0 && lifoIssues.length === 0} label={lifoIssues.length === 0 ? 'LIFO order OK' : `${lifoIssues.length} box(es) blocked`} />
+        <Check ok={boxes.length > 0 && notLoaded === 0} label={!boxes.length ? 'Nothing loaded' : notLoaded === 0 ? 'All boxes loaded' : `${notLoaded} box(es) not loaded`} />
         <Check ok={!!trip.driver_id} label={trip.driver_id ? 'Driver set' : 'No driver'} />
       </div>
       {lifoIssues.length > 0 && (

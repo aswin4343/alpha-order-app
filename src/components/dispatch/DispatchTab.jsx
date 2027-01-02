@@ -10,7 +10,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { listDeliveryStaff } from '../../utils/cloudSync.js'
 import {
   TRIP_STATUS, PLANNING, listVehicles, listVehicleSlots, saveVehicle, listTrips, createTrip, updateTrip,
-  loadTrip, loadTripCandidates, addTripStop, removeTripStop, setTripSequence, cancelTrip, tripErrorText
+  loadTrip, loadTripCandidates, addTripStop, removeTripStop, setTripSequence, setTripStopBoxes, cancelTrip, tripErrorText
 } from '../../utils/dispatchApi.js'
 import TruckLoader from './TruckLoader.jsx'
 
@@ -268,7 +268,26 @@ function TripBuilder({ tripId, onBack }) {
                       {' · '}{s.box_count} box{s.box_count === 1 ? '' : 'es'} · {s.delivery_ids.length} bill{s.delivery_ids.length === 1 ? '' : 's'}
                       {s.status !== 'pending' && ` · ${s.status}`}
                     </p>
+                    {s.qcWaiting > 0 && (
+                      <p className="text-[11px] font-semibold text-amber-700">⏳ Waiting for QC{s.delivery_ids.length > 1 ? ` (${s.qcWaiting} of ${s.delivery_ids.length} bills)` : ''}</p>
+                    )}
+                    {planning && s.qcWaiting === 0 && s.qcCartons != null && s.qcCartons !== s.box_count && (
+                      <button onClick={() => run(() => setTripStopBoxes(s.id, s.qcCartons))} disabled={busy}
+                        className="mt-0.5 rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">
+                        QC counted {s.qcCartons} carton{s.qcCartons === 1 ? '' : 's'} — use {s.qcCartons} boxes
+                      </button>
+                    )}
                   </div>
+                  {planning && (
+                    <button onClick={() => {
+                      const v = window.prompt(`Boxes for ${s.shop_name}`, String(s.box_count))
+                      if (v == null) return
+                      const n = Number(String(v).trim())
+                      if (!Number.isInteger(n) || n < 1 || n > 999) { window.alert('Enter a number from 1 to 999'); return }
+                      if (n !== s.box_count) run(() => setTripStopBoxes(s.id, n))
+                    }} disabled={busy} aria-label="Change boxes"
+                      className="h-8 rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-600 shrink-0">Boxes</button>
+                  )}
                   {planning && (
                     <div className="flex items-center gap-1 shrink-0">
                       <button onClick={() => move(i, -1)} disabled={busy || i === 0} aria-label="Earlier" className="h-8 w-8 rounded-lg border border-slate-200 bg-white text-slate-600 disabled:opacity-30">▲</button>
@@ -421,10 +440,10 @@ function AddShopsDialog({ existing, onClose, onAdd }) {
           {[1, 3, 7, 14].map((n) => <option key={n} value={n}>Bills from last {n} day{n === 1 ? '' : 's'}</option>)}
         </select>
       </div>
-      <p className="text-[11px] text-slate-400 mb-2">QC-verified bills not on another trip, one line per shop, nearest first. Boxes = QC carton count; change it if needed.</p>
+      <p className="text-[11px] text-slate-400 mb-2">Open bills not on another trip (QC can still be pending), one line per shop, nearest first. Boxes = QC carton count when QC is done; otherwise enter your estimate. The trip can only be confirmed after QC verifies every bill.</p>
       {err && <p className="text-sm text-amber-800 mb-2">{err}</p>}
       {!list && <Spinner />}
-      {list && list.length === 0 && !err && <p className="text-center text-sm text-slate-400 py-6">No QC-verified bills waiting.</p>}
+      {list && list.length === 0 && !err && <p className="text-center text-sm text-slate-400 py-6">No open bills waiting.</p>}
       <div className="space-y-1.5 max-h-[50vh] overflow-y-auto">
         {(list || []).map((c) => {
           const k = keyOf(c); const on = picked[k] != null; const dup = inTrip.has(k)
@@ -435,7 +454,8 @@ function AddShopsDialog({ existing, onClose, onAdd }) {
                 <p className="text-sm font-semibold text-slate-800 truncate">{c.shop}</p>
                 <p className="text-[11px] text-slate-500 truncate">
                   {c.route || 'No route'} · {c.distanceKm == null ? <span className="text-amber-700">location missing</span> : `${c.distanceKm} km`} · {c.deliveryIds.length} bill{c.deliveryIds.length === 1 ? '' : 's'}
-                  {c.cartons === 0 && <span className="text-amber-700"> · cartons not entered</span>}
+                  {c.qcWaiting > 0 && <span className="text-amber-700"> · QC pending{c.deliveryIds.length > 1 ? ` (${c.qcWaiting})` : ''}</span>}
+                  {c.qcWaiting === 0 && c.cartons === 0 && <span className="text-amber-700"> · cartons not entered</span>}
                   {dup && <span className="text-amber-700"> · already a stop on this trip</span>}
                 </p>
               </button>

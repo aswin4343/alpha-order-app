@@ -122,19 +122,41 @@ export async function loadTrip(id) {
   ])
   if (e1 || e2 || e3) fail(e1 || e2 || e3)
   const slots = await listVehicleSlots(trip.vehicle_id)
-  return { trip, stops: stops || [], boxes: boxes || [], log: log || [], slots }
+  // v247: QC state + QC carton count of each stop's bills
+  const billIds = [...new Set((stops || []).flatMap((s) => s.delivery_ids || []))]
+  const bills = new Map()
+  for (let k = 0; k < billIds.length; k += 200) {
+    const part = billIds.slice(k, k + 200)
+    // eslint-disable-next-line no-await-in-loop
+    let { data: rows, error: bErr } = await supabase.from('deliveries').select('id, qc_status, qc_cartons').in('id', part)
+    if (bErr && /qc_cartons/.test(bErr.message || '')) {
+      // eslint-disable-next-line no-await-in-loop
+      ;({ data: rows, error: bErr } = await supabase.from('deliveries').select('id, qc_status').in('id', part))
+    }
+    if (bErr) fail(bErr)
+    for (const r of rows || []) bills.set(r.id, r)
+  }
+  const withQc = (stops || []).map((s) => {
+    const list = (s.delivery_ids || []).map((id) => bills.get(id)).filter(Boolean)
+    const qcWaiting = list.filter((b) => b.qc_status !== 'qc_verified').length
+    const qcCartons = list.every((b) => b.qc_status === 'qc_verified' && b.qc_cartons > 0)
+      ? list.reduce((t, b) => t + b.qc_cartons, 0) : null
+    return { ...s, qcWaiting, qcCartons }
+  })
+  return { trip, stops: withQc, boxes: boxes || [], log: log || [], slots }
 }
 
 /**
- * Bills that can go on a trip: QC-verified, not cancelled / delivered, not in
- * another live trip. Grouped by shop (one stop per shop), with the QC carton
- * count as boxes and straight-line distance from the hub.
+ * Bills that can go on a trip (v247): not cancelled / delivered, not returned
+ * by QC, not in another live trip — QC may still be pending (the trip cannot
+ * be confirmed until QC verifies them). Grouped by shop (one stop per shop),
+ * with the QC carton count as boxes and straight-line distance from the hub.
  */
 export async function loadTripCandidates({ route = '', sinceDays = 7 } = {}) {
   const since = new Date(Date.now() - sinceDays * 86400000).toISOString()
   let q = supabase.from('deliveries')
     .select('id, shop_name, route, status, qc_status, qc_cartons, created_at')
-    .eq('qc_status', 'qc_verified')
+    .or('qc_status.is.null,qc_status.neq.qc_returned')
     .in('status', ['pending', 'assigned'])
     .gte('created_at', since)
     .order('created_at', { ascending: true })
@@ -145,7 +167,7 @@ export async function loadTripCandidates({ route = '', sinceDays = 7 } = {}) {
     // sql/82 not run: carton counts unknown
     ;({ data, error } = await supabase.from('deliveries')
       .select('id, shop_name, route, status, qc_status, created_at')
-      .eq('qc_status', 'qc_verified').in('status', ['pending', 'assigned']).gte('created_at', since).limit(2000))
+      .or('qc_status.is.null,qc_status.neq.qc_returned').in('status', ['pending', 'assigned']).gte('created_at', since).limit(2000))
   }
   if (error) fail(error)
   const rows = data || []
@@ -166,9 +188,10 @@ export async function loadTripCandidates({ route = '', sinceDays = 7 } = {}) {
   for (const r of rows) {
     if (taken.has(r.id)) continue
     const key = (r.shop_name || '').trim().toUpperCase()
-    if (!groups.has(key)) groups.set(key, { shop: r.shop_name, route: r.route, deliveryIds: [], cartons: 0, missingCartons: 0, firstAt: r.created_at })
+    if (!groups.has(key)) groups.set(key, { shop: r.shop_name, route: r.route, deliveryIds: [], cartons: 0, missingCartons: 0, qcWaiting: 0, firstAt: r.created_at })
     const g = groups.get(key)
     g.deliveryIds.push(r.id)
+    if (r.qc_status !== 'qc_verified') g.qcWaiting += 1
     if (r.qc_cartons > 0) g.cartons += r.qc_cartons
     else g.missingCartons += 1
   }
@@ -199,6 +222,10 @@ export async function loadTripCandidates({ route = '', sinceDays = 7 } = {}) {
   return list.sort((a, b) => (a.distanceKm == null) - (b.distanceKm == null) || (a.distanceKm ?? 0) - (b.distanceKm ?? 0) || a.shop.localeCompare(b.shop))
 }
 
+export async function setTripStopBoxes(stopId, boxes) {
+  return rpc('dispatch_set_stop_boxes', { p_stop: stopId, p_boxes: boxes })
+}
+
 export async function addTripStop(tripId, cand, boxes) {
   return rpc('dispatch_add_stop', {
     p_dispatch: tripId, p_customer: cand.customerId || null, p_shop: cand.shop,
@@ -212,6 +239,8 @@ export async function cancelTrip(tripId, reason) { return rpc('dispatch_cancel',
 /** Turn a database refusal into a short message for the screen. */
 export function tripErrorText(e) {
   if (e?.message === 'DISPATCH_NOT_INSTALLED') return 'Truck loading is not switched on yet. Ask Admin to run sql/83_truck_dispatch.sql in Supabase.'
+  const m = e?.message || ''
+  if (/Only QC-verified/i.test(m) || /dispatch_set_stop_boxes/i.test(m)) return 'Planning before QC is not switched on yet. Ask Admin to run sql/84_dispatch_plan_before_qc.sql in Supabase.'
   return (e?.message || 'Could not save. Try again.').replace(/^.*?ERROR:\s*/, '')
 }
 
