@@ -56,6 +56,12 @@ select t_check('Boxes created from carton counts (3+2+4)', (select count(*) from
 select t_check('Box numbers 1..n per shop', (select string_agg(box_no::text, ',' order by box_no) from dispatch_boxes where stop_id = :'sc') = '1,2,3,4');
 select t_check('Not-QC-verified bill refused', t_as(:DADM, format($$select dispatch_add_stop(%L,null,'SHOP F',array['b0000000-0000-0000-0000-0000000000f1']::uuid[],1)$$, :'trip')) like 'Only QC-verified%');
 
+-- dispatch_update
+select t_check('Salesperson cannot edit a trip', t_as(:REP, format($$select dispatch_update(%L,null,'a0000000-0000-0000-0000-000000000001',null,null,null)$$, :'trip')) like 'Only Admin%');
+select (t_as(:DADM, format($$select dispatch_update(%L,'2027-01-05','a0000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-0000000000d1','Anil K',true)$$, :'trip'))) is null as ok_step \gset
+select t_check('Delivery admin edits date, driver name, mixing', :'ok_step'::boolean and (select dispatch_date::text||'/'||driver_name||'/'||allow_mixing from dispatches where id=:'trip') = '2027-01-05/Anil K/true');
+select t_as(:DADM, format($$select dispatch_update(%L,'2027-01-02','a0000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-0000000000d1','Anil',false)$$, :'trip'));
+
 -- second trip cannot take the same bill
 select t_val(:ADM, $$select dispatch_create('2027-01-02','a0000000-0000-0000-0000-000000000002',null,null)$$) as trip2 \gset
 select t_check('Same bill in two live trips refused', t_as(:ADM, format($$select dispatch_add_stop(%L,null,'SHOP A',array['b0000000-0000-0000-0000-0000000000a1']::uuid[],1)$$, :'trip2')) like '%already in another live trip%');
@@ -82,6 +88,8 @@ select t_check('Slot of another vehicle refused', t_as(:DADM, format($$select di
 select (t_as(:DADM, format($$select dispatch_assign_box(%L,%L)$$, :'ba1', :'a2'))) is null as ok_step \gset
 select t_check('Moving a box leaves it in one slot only', :'ok_step'::boolean and (select count(*) from dispatch_boxes where id = :'ba1') = 1 and (select slot_id from dispatch_boxes where id = :'ba1') = :'a2');
 select t_check('Trip moved to loading', (select status from dispatches where id = :'trip') = 'loading');
+
+select t_check('Vehicle cannot change while boxes are in slots', t_as(:DADM, format($$select dispatch_update(%L,null,'a0000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-0000000000d1','Anil',false)$$, :'trip')) like 'Take the boxes out%');
 
 -- apply a full LIFO plan (what the app's suggestion sends)
 select t_check('Apply full plan (swaps allowed)', t_val(:DADM, format($$select dispatch_apply_plan(%L, %L::jsonb)$$, :'trip', json_build_array(
@@ -123,6 +131,7 @@ select t_check('Admin change after confirm needs a reason', t_as(:ADM, format($$
 select (t_as(:ADM, format($$select dispatch_assign_box(%L,%L,'B1 door stuck')$$, :'bc1', :'d1'))) is null as ok_step \gset
 select t_check('Admin change with a reason is allowed and logged', :'ok_step'::boolean and exists (select 1 from dispatch_activity_log where dispatch_id = :'trip' and action='box_moved' and details->>'reason'='B1 door stuck'));
 select t_check('Stop order locked after confirm', t_as(:DADM, format($$select dispatch_set_sequence(%L, array[%L,%L,%L]::uuid[])$$, :'trip', :'sc', :'sb', :'sa')) like 'Stop order can only change%');
+select t_check('Confirmed trip cannot be edited', t_as(:DADM, format($$select dispatch_update(%L,null,'a0000000-0000-0000-0000-000000000001',null,null,null)$$, :'trip')) like 'A confirmed trip cannot be edited%');
 select t_check('Stops cannot be added after confirm', t_as(:DADM, format($$select dispatch_add_stop(%L,null,'X',array[gen_random_uuid()],1)$$, :'trip')) like 'Stops can only be added%');
 
 -- driver run

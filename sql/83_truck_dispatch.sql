@@ -17,7 +17,7 @@
 --   functions vehicle_set_grid, dispatch_create, dispatch_add_stop,
 --             dispatch_remove_stop, dispatch_set_sequence, dispatch_apply_plan,
 --             dispatch_assign_box, dispatch_mark_loaded, dispatch_confirm,
---             dispatch_start, dispatch_unload_stop, dispatch_cancel
+--             dispatch_start, dispatch_unload_stop, dispatch_cancel, dispatch_update
 --   security  admins + delivery admins plan trips; drivers read their own
 --             confirmed trips and record unloading. Nobody else sees trips.
 --
@@ -268,6 +268,32 @@ begin
   return v_id;
 end $$;
 
+-- Change a trip's date, driver, mixing setting or vehicle while planning.
+-- The vehicle can change only while no box is in a slot.
+create or replace function public.dispatch_update(p_dispatch uuid, p_date date, p_vehicle uuid, p_driver uuid,
+                                                  p_driver_name text, p_allow_mixing boolean)
+returns void language plpgsql security definer set search_path = public as $$
+declare d record;
+begin
+  perform public._dispatch_require_admin();
+  select * into d from public.dispatches where id = p_dispatch for update;
+  if d.id is null then raise exception 'Trip not found'; end if;
+  if d.status not in ('draft','loading','loaded') then raise exception 'A confirmed trip cannot be edited'; end if;
+  if p_vehicle is distinct from d.vehicle_id then
+    if exists (select 1 from public.dispatch_boxes where dispatch_id = p_dispatch and slot_id is not null) then
+      raise exception 'Take the boxes out of their slots before changing the vehicle';
+    end if;
+    if not exists (select 1 from public.vehicles where id = p_vehicle and active) then raise exception 'Vehicle not found or inactive'; end if;
+  end if;
+  update public.dispatches
+     set dispatch_date = coalesce(p_date, dispatch_date), vehicle_id = coalesce(p_vehicle, vehicle_id),
+         driver_id = p_driver, driver_name = nullif(btrim(coalesce(p_driver_name, '')), ''),
+         allow_mixing = coalesce(p_allow_mixing, allow_mixing)
+   where id = p_dispatch;
+  perform public._dispatch_log(p_dispatch, 'trip_updated', null, null,
+    jsonb_build_object('date', p_date, 'vehicle', p_vehicle, 'driver', p_driver, 'driver_name', p_driver_name, 'allow_mixing', p_allow_mixing));
+end $$;
+
 -- Add a shop (its bills) as the next stop. Boxes 1..n are created from p_boxes.
 create or replace function public.dispatch_add_stop(p_dispatch uuid, p_customer uuid, p_shop text, p_delivery_ids uuid[],
                                                     p_boxes integer, p_distance_km numeric default null,
@@ -515,7 +541,7 @@ do $$
 declare f text;
 begin
   foreach f in array array[
-    'vehicle_set_grid(uuid,integer,integer,integer)',
+    'vehicle_set_grid(uuid,integer,integer,integer)', 'dispatch_update(uuid,date,uuid,uuid,text,boolean)',
     'dispatch_create(date,uuid,uuid,text)', 'dispatch_add_stop(uuid,uuid,text,uuid[],integer,numeric,text,numeric)',
     'dispatch_remove_stop(uuid)', 'dispatch_set_sequence(uuid,uuid[])', 'dispatch_apply_plan(uuid,jsonb)',
     'dispatch_assign_box(uuid,uuid,text)', 'dispatch_mark_loaded(uuid,boolean)', 'dispatch_confirm(uuid,text)',
@@ -581,7 +607,7 @@ commit;
 
 notify pgrst, 'reload schema';
 
--- Check: expect 7 | 13 | 0
+-- Check: expect 7 | 14 | 0
 select
   (select count(*) from information_schema.tables where table_schema = 'public'
      and table_name in ('vehicles','vehicle_slots','dispatches','dispatch_stops','dispatch_boxes',
@@ -589,6 +615,6 @@ select
   (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
     where n.nspname = 'public' and p.proname in ('vehicle_set_grid','dispatch_create','dispatch_add_stop',
       'dispatch_remove_stop','dispatch_set_sequence','dispatch_apply_plan','dispatch_assign_box',
-      'dispatch_mark_loaded','dispatch_confirm','dispatch_start','dispatch_unload_stop','dispatch_cancel',
+      'dispatch_mark_loaded','dispatch_confirm','dispatch_start','dispatch_unload_stop','dispatch_cancel','dispatch_update',
       'is_dispatch_admin')) as functions,
   (select count(*) from public.dispatches) as trips;

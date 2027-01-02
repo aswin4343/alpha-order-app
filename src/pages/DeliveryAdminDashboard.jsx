@@ -17,6 +17,7 @@ import {
 } from '../utils/cloudSync.js'
 import appIcon from '../assets/app_icon.png'
 import ReportPanel from '../components/ReportPanel.jsx'
+import DispatchTab from '../components/dispatch/DispatchTab.jsx'
 
 const STATUS_LABEL = {
   pending: 'Pending',
@@ -276,7 +277,8 @@ export default function DeliveryAdminDashboard() {
                 ['orders', 'Orders'],
                 ['staff', 'Delivery Staff'],
                 ['drivers', 'Drivers'],
-                ['attendance', 'Attendance']
+                ['attendance', 'Attendance'],
+                ['dispatch', 'Trucks']
               ].map(([k, l]) => (
                 <button
                   key={k}
@@ -488,6 +490,8 @@ export default function DeliveryAdminDashboard() {
             {tab === 'attendance' && <AttendanceView />}
 
             {tab === 'drivers' && <DriversView />}
+
+            {tab === 'dispatch' && <DispatchTab />}
           </>
         )}
       </main>
